@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuthMutations } from "@/api/hooks";
 import { DataLintLogo } from "@/components/brand/DataLintLogo";
+import { AnimatedTraySprite } from "@/components/common/AnimatedTraySprite";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -47,15 +48,24 @@ export default function AuthPage() {
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex items-center justify-center px-4 py-10">
-      <div className="w-full max-w-[420px] space-y-6">
-        <div className="flex flex-col items-center gap-2 text-center">
+      <div className="w-full max-w-[420px] lg:max-w-[880px] grid grid-cols-1 lg:grid-cols-12 items-center gap-8 lg:gap-12">
+        <div className="lg:col-span-6 flex flex-col items-center lg:items-start text-center lg:text-left space-y-4">
           <DataLintLogo />
-          <p className="text-[13px] text-[var(--text-secondary)]">
-            Sign in to access your datasets, analysis jobs, and AI chat threads.
-          </p>
+          <div className="py-1 flex justify-center lg:justify-start">
+            <AnimatedTraySprite scale={2} className="hidden sm:block" />
+            <AnimatedTraySprite scale={1} className="sm:hidden" />
+          </div>
+          <div className="space-y-1.5 max-w-sm">
+            <h1 className="text-[20px] font-medium tracking-[-0.015em] text-[var(--text-primary)] leading-snug">
+              Data reliability workbench
+            </h1>
+            <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed">
+              Sign in to profile tabular datasets, inspect quality findings, and validate fixes before applying changes.
+            </p>
+          </div>
         </div>
 
-        <div className="rounded-[var(--radius-card)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 shadow-xs space-y-5">
+        <div className="lg:col-span-6 w-full max-w-[420px] mx-auto rounded-[var(--radius-card)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 shadow-xs space-y-5">
           <div
             role="tablist"
             aria-label="Authentication mode"

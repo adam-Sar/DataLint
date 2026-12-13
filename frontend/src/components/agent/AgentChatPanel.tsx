@@ -13,6 +13,7 @@ import { recommendationsApi } from "@/api/endpoints";
 import { useAgentMutations, useAgentThread } from "@/api/hooks";
 import type { ApplyRecommendationResponse, PendingApplyAction } from "@/api/types";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
+import { SpotArtwork } from "@/components/common/SpotArtwork";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -259,29 +260,37 @@ export function AgentChatPanel({
 
         <div className="max-h-[480px] min-h-[260px] overflow-y-auto space-y-3 pr-1">
           {messages.length === 0 && !isBusy ? (
-            <div className="space-y-3 rounded-[var(--radius-control)] border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)] p-5">
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                {datasetName
-                  ? `Ready to inspect ${datasetName}${versionNumber ? ` (v${versionNumber})` : ""}.`
-                  : "Select a dataset or ask a workspace question."}
-              </div>
-              <p className="text-[12px] text-[var(--text-secondary)]">
-                Ask about columns, sample rows, duplicate or outlier bounds, version drift, or refine candidate fixes before applying.
-              </p>
-              {datasetId && (
-                <div className="flex flex-wrap gap-2 pt-1">
-                  {STARTER_PROMPTS.map((prompt) => (
-                    <button
-                      key={prompt}
-                      type="button"
-                      onClick={() => void dispatchPrompt(prompt)}
-                      className="rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-raised)] hover:text-[var(--text-primary)] cursor-pointer"
-                    >
-                      {prompt}
-                    </button>
-                  ))}
+            <div className="rounded-[var(--radius-control)] border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)] p-5">
+              <div className="flex items-start gap-4">
+                <SpotArtwork
+                  variant="drafting-folio"
+                  className="hidden sm:block h-20 w-20 mt-0.5"
+                />
+                <div className="space-y-3 min-w-0 flex-1">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                    {datasetName
+                      ? `Ready to inspect ${datasetName}${versionNumber ? ` (v${versionNumber})` : ""}.`
+                      : "Select a dataset or ask a workspace question."}
+                  </div>
+                  <p className="text-[12px] text-[var(--text-secondary)]">
+                    Ask about columns, sample rows, duplicate or outlier bounds, version drift, or refine candidate fixes before applying.
+                  </p>
+                  {datasetId && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {STARTER_PROMPTS.map((prompt) => (
+                        <button
+                          key={prompt}
+                          type="button"
+                          onClick={() => void dispatchPrompt(prompt)}
+                          className="rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-raised)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          {prompt}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
             </div>
           ) : (
             messages.map((msg) => {

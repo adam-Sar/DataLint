@@ -1,10 +1,11 @@
 import { useState, type DragEvent, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { FileSpreadsheet, Upload } from "lucide-react";
+import { FileSpreadsheet } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { uploadDataset } from "@/api/client";
 import { useLimits } from "@/api/hooks";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
+import { SpotArtwork } from "@/components/common/SpotArtwork";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -184,9 +185,9 @@ export function UploadDatasetModal({ open, onOpenChange }: UploadDatasetModalPro
               </div>
             ) : (
               <>
-                <Upload
-                  className="mb-2 h-5 w-5 text-[var(--text-muted)]"
-                  strokeWidth={1.5}
+                <SpotArtwork
+                  variant="drafting-intake"
+                  className="mb-2 h-20 w-20"
                 />
                 <div className="text-[13px] font-medium text-[var(--text-primary)]">
                   Drop a CSV or Parquet file here, or browse

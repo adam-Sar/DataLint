@@ -6,6 +6,7 @@ import type { JobKindLiteral, JobResponse } from "@/api/types";
 import { JobStatusBadge } from "@/components/common/DomainBadges";
 import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
+import { SpotArtwork } from "@/components/common/SpotArtwork";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -148,6 +149,7 @@ export default function JobsPage() {
       {datasets.length === 0 && !loadingDatasets ? (
         <EmptyState
           icon={PlaySquare}
+          illustration="drafting-chronograph"
           title="No datasets yet"
           description="Upload a dataset before running analysis jobs."
         />
@@ -231,8 +233,11 @@ export default function JobsPage() {
             {loadingJobs ? (
               <div className="p-6 text-[13px] text-[var(--text-muted)]">Loading jobs...</div>
             ) : (jobsData?.items.length ?? 0) === 0 ? (
-              <div className="p-8 text-center text-[13px] text-[var(--text-muted)]">
-                No jobs recorded for this dataset yet.
+              <div className="flex flex-col items-center justify-center gap-2 p-8 text-center">
+                <SpotArtwork variant="drafting-chronograph" className="h-24 w-24" />
+                <p className="text-[13px] text-[var(--text-muted)]">
+                  No jobs recorded for this dataset yet.
+                </p>
               </div>
             ) : (
               <Table>

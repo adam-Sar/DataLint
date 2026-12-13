@@ -105,6 +105,7 @@ export default function QualityScoreTab({
         )}
         <EmptyState
           icon={Gauge}
+          illustration="drafting-gauge"
           title={
             detectionsReady
               ? "No quality score yet"

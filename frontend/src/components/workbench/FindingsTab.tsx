@@ -230,6 +230,7 @@ export default function FindingsTab({
       {items.length === 0 && !findingsQuery.isLoading ? (
         <EmptyState
           icon={AlertTriangle}
+          illustration="drafting-clean"
           title={
             profileReady
               ? "No findings"

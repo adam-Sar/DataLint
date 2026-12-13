@@ -135,6 +135,7 @@ export default function DatasetsCatalogPage() {
       ) : items.length === 0 ? (
         <EmptyState
           icon={Database}
+          illustration={totalCount === 0 ? "drafting-tray" : undefined}
           title={
             totalCount === 0
               ? "No datasets yet"

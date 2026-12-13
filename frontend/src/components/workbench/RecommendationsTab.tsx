@@ -464,6 +464,7 @@ export default function RecommendationsTab({
         )}
         <EmptyState
           icon={ShieldCheck}
+          illustration="drafting-blueprint"
           title={
             detectionsReady
               ? "No recommendations yet"

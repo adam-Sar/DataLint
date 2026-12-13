@@ -159,6 +159,7 @@ export default function AIReasoningTab({
           )}
           <EmptyState
             icon={Bot}
+            illustration="drafting-folio"
             title={
               detectionsReady
                 ? "No automated summary saved yet"

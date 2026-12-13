@@ -1,9 +1,14 @@
 import type { LucideIcon } from "lucide-react";
+import {
+  SpotArtwork,
+  type SpotArtworkVariant,
+} from "@/components/common/SpotArtwork";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 interface EmptyStateProps {
   icon: LucideIcon;
+  illustration?: SpotArtworkVariant;
   title: string;
   description: string;
   actionLabel?: string;
@@ -16,6 +21,7 @@ interface EmptyStateProps {
 
 export function EmptyState({
   icon: Icon,
+  illustration,
   title,
   description,
   actionLabel,
@@ -32,9 +38,19 @@ export function EmptyState({
         className,
       )}
     >
-      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)]">
-        <Icon className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
-      </div>
+      {illustration ? (
+        <div className="mb-3 flex items-center justify-center">
+          <SpotArtwork
+            variant={illustration}
+            scale={1}
+            className={illustration === "animated-tray" ? undefined : "h-28 w-28"}
+          />
+        </div>
+      ) : (
+        <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)]">
+          <Icon className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
+        </div>
+      )}
       <h3 className="text-[15px] font-medium text-[var(--text-primary)]">{title}</h3>
       <p className="mt-1 max-w-md text-[13px] text-[var(--text-secondary)]">
         {description}

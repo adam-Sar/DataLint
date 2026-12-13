@@ -3,9 +3,13 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Database } from "lucide-react";
 import { DataLintApiError, requestJson } from "@/api/client";
 import type { DatasetProfileResponse, FindingResponse } from "@/api/types";
+import { AnimatedTraySprite } from "@/components/common/AnimatedTraySprite";
+import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
+import { SpotArtwork } from "@/components/common/SpotArtwork";
 import AuthPage from "@/pages/AuthPage";
 import FindingsTab from "@/components/workbench/FindingsTab";
 import ProfileTab from "@/components/workbench/ProfileTab";
@@ -899,5 +903,53 @@ describe("AuthPage", () => {
         }),
       );
     });
+  });
+});
+
+describe("SpotArtwork & AnimatedTraySprite", () => {
+  it("renders the animated pixel tray sprite at exact integer scale", () => {
+    render(<AnimatedTraySprite scale={2} />);
+    const sprite = screen.getByRole("img", {
+      name: /animated isometric pixel illustration/i,
+    });
+    expect(sprite).toHaveStyle({
+      width: "310px",
+      height: "238px",
+    });
+  });
+
+  it("renders animated drafting SVG artwork and integrates cleanly with EmptyState", () => {
+    render(
+      <EmptyState
+        icon={Database}
+        illustration="drafting-gauge"
+        title="Findings required"
+        description="Run detectors first."
+      />,
+    );
+    expect(screen.getByText("Findings required")).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: /analog calibration gauge/i }),
+    ).toBeInTheDocument();
+
+    render(<SpotArtwork variant="animated-tray" scale={1} />);
+    expect(
+      screen.getByRole("img", {
+        name: /animated isometric pixel illustration/i,
+      }),
+    ).toHaveStyle({ width: "155px", height: "119px" });
+
+    render(<SpotArtwork variant="drafting-folio" />);
+    render(<SpotArtwork variant="drafting-intake" />);
+    render(<SpotArtwork variant="drafting-chronograph" />);
+    render(<SpotArtwork variant="drafting-blueprint" />);
+    render(<SpotArtwork variant="drafting-clean" />);
+    render(<SpotArtwork variant="drafting-tray" />);
+    expect(screen.getByRole("img", { name: /optical inspection loupe/i })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /archival intake tray/i })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /mechanical laboratory chronograph/i })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /set-square triangle/i })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /emerald inspection seal/i })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /sliding cobalt caliper/i })).toBeInTheDocument();
   });
 });

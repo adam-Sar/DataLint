@@ -38,7 +38,7 @@ from app.core.config import Settings
 from app.db.models.ai_interpretation import AIInterpretation
 from app.db.models.dataset import DatasetVersion
 from app.db.models.finding import Finding
-from app.db.models.profile import DatasetProfile
+from app.db.models.profile import ColumnProfile, DatasetProfile
 from app.db.models.quality_score import QualityScore
 from app.db.repositories.ai_interpretations import AIInterpretationRepository
 
@@ -89,12 +89,14 @@ class ReasoningService:
             raise InterpretationNotAvailableError()
         score = self._latest_score(profile.dataset_version_id)
         context_findings = self._build_finding_context(findings_rows)
+        column_summaries = self._column_summaries(profile_id)
         prompt = build_interpretation_prompt(
             dataset_name=dataset.name,
             profile_id=str(profile.id),
             score=score.score if score else None,
             grade=score.grade if score else None,
             findings=context_findings,
+            column_summaries=column_summaries,
         )
         try:
             response = self.provider.complete(
@@ -199,6 +201,32 @@ class ReasoningService:
             .limit(1)
         )
         return self.session.scalar(statement)
+
+    def _column_summaries(self, profile_id: UUID) -> list[dict[str, Any]]:
+        rows = self.session.scalars(
+            select(ColumnProfile)
+            .where(ColumnProfile.dataset_profile_id == profile_id)
+            .order_by(ColumnProfile.ordinal_position.asc())
+        ).all()
+        summaries: list[dict[str, Any]] = []
+        for cp in rows[:30]:
+            m = cp.metrics or {}
+            top = [
+                str(item.get("value", ""))[:40]
+                for item in (m.get("top_values") or [])[:3]
+                if isinstance(item, dict)
+            ]
+            summaries.append(
+                {
+                    "name": cp.name,
+                    "physical_type": m.get("physical_type"),
+                    "null_rate": m.get("null_rate"),
+                    "distinct_rate": m.get("distinct_rate"),
+                    "mean_len": (m.get("string_length") or {}).get("mean"),
+                    "top_values": top,
+                }
+            )
+        return summaries
 
     def _build_finding_context(self, findings: Sequence[Finding]) -> list[dict[str, Any]]:
         context: list[dict[str, Any]] = []

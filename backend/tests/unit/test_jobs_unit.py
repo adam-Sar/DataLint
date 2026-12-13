@@ -417,7 +417,7 @@ def test_run_job_recommendations_kind_returns_succeeded(
         validation_service=validation_service,
     )
     assert outcome.status is JobStatus.SUCCEEDED
-    assert outcome.result["count"] == 1
+    assert outcome.result["count"] == 2
 
 
 def test_run_job_validations_kind_returns_succeeded(
@@ -581,7 +581,7 @@ def test_job_service_run_recommendations_persists_succeeded_row(
     )
     assert row.status == JobStatus.SUCCEEDED.value
     assert row.kind == JobKind.RECOMMENDATIONS.value
-    assert row.result["count"] == 1
+    assert row.result["count"] == 2
 
 
 def test_job_service_run_validations_persists_succeeded_row(

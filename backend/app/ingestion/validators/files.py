@@ -34,11 +34,12 @@ def normalize_original_filename(filename: str | None) -> str:
 def validate_column_names(names: list[str]) -> None:
     if not names:
         raise InvalidDatasetFileError("missing_columns")
-    if any(not name.strip() for name in names):
+    if not any(name.strip() for name in names):
         raise InvalidDatasetFileError("blank_column_name")
     if any(len(name) > _MAX_COLUMN_NAME_LENGTH for name in names):
         raise InvalidDatasetFileError("column_name_too_long")
-    if len(set(names)) != len(names):
+    non_blank = [name for name in names if name.strip()]
+    if len(set(non_blank)) != len(non_blank):
         raise InvalidDatasetFileError("duplicate_column_names")
 
 
@@ -68,9 +69,12 @@ class DatasetFileValidator:
 
     @staticmethod
     def _validate_csv_header(path: Path) -> None:
+        from app.ingestion.readers.csv import detect_csv_delimiter
+
         try:
+            delimiter = detect_csv_delimiter(path)
             with path.open("r", encoding="utf-8-sig", newline="") as source:
-                reader = csv.reader(source, strict=True)
+                reader = csv.reader(source, delimiter=delimiter, strict=False)
                 header = next(reader, None)
         except (UnicodeDecodeError, csv.Error) as exc:
             raise InvalidDatasetFileError("invalid_csv_header") from exc

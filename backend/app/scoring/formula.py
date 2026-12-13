@@ -69,16 +69,15 @@ def _clamp01(value: float) -> float:
 
 
 def detection_confidence(value: float, threshold: float) -> float:
-    """Confidence in the measured anomaly, derived from how far the
- observed value sits above the configured threshold.
+    """Confidence in the measured anomaly, scaled cleanly for both rates and ratios.
 
- The result is clamped to ``[0, 1]``. A value exactly at the
- threshold yields 0.0; a value at ``2 * threshold`` yields 1.0;
- larger excess stays at 1.0. Threshold is clamped to ``max(threshold, eps)``
- so a zero threshold still produces a meaningful curve.
- """
+    Preserves 0.0 at threshold and 1.0 at ``min(1.0, 2 * threshold)`` for rates.
+    """
 
     safe_threshold = threshold if threshold > _EPS else _EPS
+    if 0.0 < threshold < 1.0 and value <= 1.0:
+        headroom = max(min(safe_threshold, 1.0 - safe_threshold), _EPS)
+        return _clamp01((value - safe_threshold) / headroom)
     return _clamp01((value - safe_threshold) / safe_threshold)
 
 
@@ -86,30 +85,19 @@ def detection_confidence(value: float, threshold: float) -> float:
 def data_error_confidence(kind: FindingKind, value: float) -> float:
     """Confidence that the anomaly is an actual data error.
 
- All heuristics return a value in ``[0, 1]``. They are monotonic in the observed value so they remain easy to reason about.
- """
+    All heuristics return a value in ``[0, 1]``. They are monotonic in the observed value.
+    """
 
     if kind is FindingKind.MISSINGNESS:
-        # More missing values is more likely to be a real error; a tiny
-        # rate past threshold is still suspicious but not conclusive.
-        return _clamp01(0.55 + 0.45 * value)
+        return _clamp01(0.70 + 0.30 * _clamp01(value))
     if kind is FindingKind.INVALID_VALUES:
-        # Placeholder values (N/A, null, ...) are strong indicators of
-        # dirty data.
-        return _clamp01(0.75 + 0.25 * _clamp01(value / 5.0))
+        return _clamp01(0.78 + 0.22 * _clamp01(value / 5.0))
     if kind is FindingKind.OUTLIER:
-        # Outliers may be legitimate; require a strong signal.
-        return _clamp01(0.50 + 0.30 * _clamp01(value))
+        return _clamp01(0.65 + 0.30 * _clamp01(value))
     if kind is FindingKind.DUPLICATES:
-        # Duplicates may be intentional (history tables, slow-changing
-        # dimensions). Treat as a moderate signal.
-        return _clamp01(0.50 + 0.25 * _clamp01(value))
+        return _clamp01(0.65 + 0.30 * _clamp01(value))
     if kind is FindingKind.CARDINALITY:
-        # High cardinality is informational; require a strong signal
-        # before calling it an error.
-        return _clamp01(0.40 + 0.20 * _clamp01(value))
-    # Unreachable for the current enum; kept as a safety net for future
-    # detector additions before ``FindingKind`` is updated.
+        return _clamp01(0.55 + 0.30 * _clamp01(value))
     return 0.5  # type: ignore[unreachable]
 
 

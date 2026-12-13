@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
@@ -15,16 +15,23 @@ from app.schemas.common import ErrorResponse
 from app.schemas.datasets import Pagination
 from app.schemas.history import (
     CategoricalDriftResponse,
+    ColumnChangeResponse,
     ColumnDiffResponse,
+    DiffSummaryResponse,
     DistributionDriftResponse,
+    FindingDeltaItemResponse,
+    FindingsDeltaResponse,
     HistoryComparisonListResponse,
     HistoryComparisonRequest,
     HistoryComparisonResponse,
     LineageEdgeResponse,
     LineageResponse,
     NumericDriftResponse,
+    RowDiffItemResponse,
     SchemaDiffResponse,
     ScoreDriftResponse,
+    ValueTransitionResponse,
+    VersionDiffResponse,
 )
 
 router = APIRouter(
@@ -226,6 +233,106 @@ def get_dataset_lineage(
             )
             for edge in edges
         ],
+    )
+
+
+@router.get(
+    "/{dataset_id}/versions/diff",
+    response_model=VersionDiffResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+    summary="Compute row-, cell-, and column-level changes between two dataset versions",
+    operation_id="diff_dataset_versions",
+)
+def diff_dataset_versions(
+    dataset_id: UUID,
+    service: Annotated[HistoryService, Depends(get_history_service)],
+    base_version_id: UUID = Query(...),
+    target_version_id: UUID = Query(...),
+    key_columns: list[str] | None = Query(default=None),
+    status_filter: Literal["all", "changed", "added", "removed", "modified", "unchanged"] = Query(
+        default="changed"
+    ),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=_MAX_PAGE_SIZE),
+) -> VersionDiffResponse:
+    """Return bounded row/cell/column diffs and findings delta between two versions."""
+    diff_result, findings_delta = service.version_diff(
+        dataset_id=dataset_id,
+        base_version_id=base_version_id,
+        target_version_id=target_version_id,
+        key_columns=key_columns,
+        status_filter=status_filter,
+        page=page,
+        page_size=page_size,
+    )
+    return VersionDiffResponse(
+        dataset_id=dataset_id,
+        base_version_id=base_version_id,
+        target_version_id=target_version_id,
+        mode=diff_result.mode,
+        key_columns=list(diff_result.key_columns),
+        suggested_key_columns=list(diff_result.suggested_key_columns),
+        base_columns=list(diff_result.base_columns),
+        target_columns=list(diff_result.target_columns),
+        shared_columns=list(diff_result.shared_columns),
+        summary=DiffSummaryResponse(
+            base_rows=diff_result.summary.base_rows,
+            target_rows=diff_result.summary.target_rows,
+            row_delta=diff_result.summary.row_delta,
+            added_rows=diff_result.summary.added_rows,
+            removed_rows=diff_result.summary.removed_rows,
+            modified_rows=diff_result.summary.modified_rows,
+            unchanged_rows=diff_result.summary.unchanged_rows,
+            changed_cells=diff_result.summary.changed_cells,
+            sampled=diff_result.summary.sampled,
+            sample_limit=diff_result.summary.sample_limit,
+        ),
+        column_changes=[
+            ColumnChangeResponse(
+                column=item.column,
+                change_type=item.change_type,
+                base_dtype=item.base_dtype,
+                target_dtype=item.target_dtype,
+                nulls_base=item.nulls_base,
+                nulls_target=item.nulls_target,
+                nulls_delta=item.nulls_delta,
+                distinct_base=item.distinct_base,
+                distinct_target=item.distinct_target,
+                modified_cells_count=item.modified_cells_count,
+                top_transitions=[
+                    ValueTransitionResponse(
+                        from_value=tr.from_value,
+                        to_value=tr.to_value,
+                        count=tr.count,
+                    )
+                    for tr in item.top_transitions
+                ],
+            )
+            for item in diff_result.column_changes
+        ],
+        findings_delta=FindingsDeltaResponse(
+            resolved_count=findings_delta["resolved_count"],
+            introduced_count=findings_delta["introduced_count"],
+            persisting_count=findings_delta["persisting_count"],
+            items=[FindingDeltaItemResponse(**entry) for entry in findings_delta["items"]],
+        ),
+        rows=[
+            RowDiffItemResponse(
+                status=row.status,
+                key=row.key,
+                base_row_index=row.base_row_index,
+                target_row_index=row.target_row_index,
+                changed_columns=list(row.changed_columns),
+                cell_diffs=row.cell_diffs,
+                base_row=row.base_row,
+                target_row=row.target_row,
+            )
+            for row in diff_result.rows
+        ],
+        pagination=_pagination(page, page_size, diff_result.total_filtered_rows),
     )
 
 

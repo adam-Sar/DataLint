@@ -45,21 +45,19 @@ def build_interpretation_prompt(
     score: float | None,
     grade: str | None,
     findings: list[dict[str, Any]],
+    column_summaries: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Return the deterministic prompt the LLM provider receives.
-
- The prompt is plain text so any provider can consume it. The
- expected response is ``InterpretationResponseSchema``.
- """
+    """Return the deterministic prompt the LLM provider receives."""
 
     header = (
-        "You are a deterministic data quality analyst. Read the\n"
-        "structured context below and produce a short, evidence-based\n"
-        "interpretation. Do not invent findings; only reference the\n"
-        "finding ids provided. Return JSON matching the\n"
-        "InterpretationResponseSchema. Keep the summary under 2000\n"
-        "characters. Prefer fewer, higher-confidence hypotheses over\n"
-        "many speculative ones.\n"
+        "You are a senior data quality engineer. Read the dataset profile context\n"
+        "and findings below and produce an insightful, common-sense engineering\n"
+        "interpretation. Reason critically about each column's real-world semantic\n"
+        "role (e.g. free-text titles/descriptions and unique IDs naturally have high\n"
+        "distinct rates and should NOT be described as problems or collapsed into 'Other').\n"
+        "Distinguish true defects (nulls, sentinels, corruption, duplicates, outliers)\n"
+        "from benign/expected cardinality signals, citing supporting finding_ids.\n"
+        "Return JSON matching InterpretationResponseSchema under 2000 characters.\n"
     )
     context_lines = [
         f"dataset_name: {dataset_name}",
@@ -68,6 +66,20 @@ def build_interpretation_prompt(
         f"current_grade: {grade if grade is not None else 'unknown'}",
         f"finding_count: {len(findings)}",
     ]
+    if column_summaries:
+        context_lines.append("columns:")
+        for col in column_summaries[:30]:
+            context_lines.append(
+                "  - name={name} type={physical_type} null_rate={null_rate} "
+                "distinct_rate={distinct_rate} str_mean_len={mean_len} top_values={top}".format(
+                    name=col.get("name", ""),
+                    physical_type=col.get("physical_type", ""),
+                    null_rate=col.get("null_rate"),
+                    distinct_rate=col.get("distinct_rate"),
+                    mean_len=col.get("mean_len"),
+                    top=col.get("top_values"),
+                )
+            )
     if findings:
         context_lines.append("findings:")
         for item in findings:

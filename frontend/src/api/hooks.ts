@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { DataLintApiError } from "./client";
 import {
   agentApi,
@@ -18,6 +18,7 @@ import type {
   HistoryComparisonRequest,
   JobCreateRequest,
   QualityScoreResponse,
+  RecommendationRunMode,
 } from "./types";
 
 export const queryKeys = {
@@ -26,8 +27,25 @@ export const queryKeys = {
   datasets: (page: number, pageSize: number) => ["datasets", page, pageSize] as const,
   dataset: (id: string) => ["dataset", id] as const,
   versions: (id: string) => ["dataset", id, "versions"] as const,
-  rows: (id: string, versionId: string, page: number, pageSize: number) =>
-    ["dataset", id, "version", versionId, "rows", page, pageSize] as const,
+  rows: (
+    id: string,
+    versionId: string,
+    page: number,
+    pageSize: number,
+    sortBy?: string,
+    sortDir?: "asc" | "desc",
+  ) =>
+    [
+      "dataset",
+      id,
+      "version",
+      versionId,
+      "rows",
+      page,
+      pageSize,
+      sortBy ?? "",
+      sortBy ? sortDir ?? "asc" : "",
+    ] as const,
   profile: (id: string, versionId?: string) =>
     ["dataset", id, "profile", versionId ?? "latest"] as const,
   profiles: (id: string) => ["dataset", id, "profiles"] as const,
@@ -37,6 +55,26 @@ export const queryKeys = {
     ["dataset", id, "score", versionId ?? "latest"] as const,
   scores: (id: string) => ["dataset", id, "scores"] as const,
   comparisons: (id: string) => ["dataset", id, "comparisons"] as const,
+  versionDiff: (
+    id: string,
+    baseVersionId: string,
+    targetVersionId: string,
+    keyColumns: string[],
+    statusFilter: string,
+    page: number,
+    pageSize: number,
+  ) =>
+    [
+      "dataset",
+      id,
+      "version-diff",
+      baseVersionId,
+      targetVersionId,
+      keyColumns.join(","),
+      statusFilter,
+      page,
+      pageSize,
+    ] as const,
   lineage: (id: string) => ["dataset", id, "lineage"] as const,
   interpretations: (id: string, versionId?: string, profileId?: string) =>
     ["dataset", id, "interpretations", versionId ?? "all", profileId ?? "all"] as const,
@@ -102,10 +140,13 @@ export function useVersionRows(
   page = 1,
   pageSize = 50,
   enabled = true,
+  sortBy?: string,
+  sortDir: "asc" | "desc" = "asc",
 ) {
   return useQuery({
-    queryKey: queryKeys.rows(datasetId, versionId ?? "", page, pageSize),
-    queryFn: () => datasetsApi.previewRows(datasetId, versionId!, page, pageSize),
+    queryKey: queryKeys.rows(datasetId, versionId ?? "", page, pageSize, sortBy, sortDir),
+    queryFn: () =>
+      datasetsApi.previewRows(datasetId, versionId!, page, pageSize, sortBy, sortDir),
     enabled: Boolean(datasetId && versionId && enabled),
     retry: retryUnlessMissingOrConflict,
   });
@@ -181,6 +222,47 @@ export function useDatasetComparisons(datasetId: string) {
     queryKey: queryKeys.comparisons(datasetId),
     queryFn: () => historyApi.listComparisons(datasetId, 1, 50),
     enabled: Boolean(datasetId),
+    retry: retryUnlessMissingOrConflict,
+  });
+}
+
+export function useVersionDiff(
+  datasetId: string,
+  baseVersionId?: string,
+  targetVersionId?: string,
+  keyColumns: string[] = [],
+  statusFilter: "all" | "changed" | "added" | "removed" | "modified" | "unchanged" = "changed",
+  page = 1,
+  pageSize = 50,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: queryKeys.versionDiff(
+      datasetId,
+      baseVersionId ?? "",
+      targetVersionId ?? "",
+      keyColumns,
+      statusFilter,
+      page,
+      pageSize,
+    ),
+    queryFn: () =>
+      historyApi.diff(datasetId, {
+        baseVersionId: baseVersionId!,
+        targetVersionId: targetVersionId!,
+        keyColumns,
+        statusFilter,
+        page,
+        pageSize,
+      }),
+    enabled: Boolean(
+      datasetId &&
+        baseVersionId &&
+        targetVersionId &&
+        baseVersionId !== targetVersionId &&
+        enabled,
+    ),
+    placeholderData: keepPreviousData,
     retry: retryUnlessMissingOrConflict,
   });
 }
@@ -264,7 +346,9 @@ export function useDatasetMutations(datasetId: string) {
   });
 
   const runRecommendations = useMutation({
-    mutationFn: () => recommendationsApi.run(datasetId),
+    mutationFn: (
+      opts?: { mode?: RecommendationRunMode; signal?: AbortSignal } | void,
+    ) => recommendationsApi.run(datasetId, opts ?? undefined),
     onSuccess: invalidateWorkbench,
   });
 

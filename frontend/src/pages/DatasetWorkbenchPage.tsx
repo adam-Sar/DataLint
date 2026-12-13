@@ -1,14 +1,17 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { motion } from "motion/react";
 import {
+  AlertTriangle,
   Check,
   ChevronRight,
   Copy,
   GitCompare,
   Play,
   Trash2,
+  X,
 } from "lucide-react";
+import { DataLintApiError } from "@/api/client";
 import {
   isNotReadyConflict,
   useDataset,
@@ -123,7 +126,9 @@ export default function DatasetWorkbenchPage() {
   const [pipelineStep, setPipelineStep] = useState<string | null>(null);
   const [pipelineNotice, setPipelineNotice] = useState<string | null>(null);
   const [pipelineError, setPipelineError] = useState<unknown>(null);
+  const [recMode, setRecMode] = useState<"ai" | "rules">("ai");
   const [copiedSha, setCopiedSha] = useState(false);
+  const pipelineAbortRef = useRef<AbortController | null>(null);
 
   const setTab = (tab: WorkbenchTabId, extra?: Record<string, string | null>) => {
     const next = new URLSearchParams(searchParams);
@@ -140,11 +145,16 @@ export default function DatasetWorkbenchPage() {
   const runFullPipeline = async () => {
     setPipelineError(null);
     setPipelineNotice(null);
+    pipelineAbortRef.current?.abort();
+    const controller = new AbortController();
+    pipelineAbortRef.current = controller;
     try {
       setPipelineStep("Profiling...");
       await mutations.runProfile.mutateAsync();
+      if (controller.signal.aborted) return;
       setPipelineStep("Detecting...");
       const detectionRun = await mutations.runDetections.mutateAsync();
+      if (controller.signal.aborted) return;
       if (detectionRun.finding_count === 0) {
         setPipelineNotice(
           "No findings detected. Score, AI reasoning, and recommendations only run when findings exist.",
@@ -153,15 +163,34 @@ export default function DatasetWorkbenchPage() {
       }
       setPipelineStep("Scoring...");
       await mutations.runScore.mutateAsync();
+      if (controller.signal.aborted) return;
       setPipelineStep("Interpreting...");
       await mutations.runInterpretation.mutateAsync();
-      setPipelineStep("Recommending...");
-      await mutations.runRecommendations.mutateAsync();
+      if (controller.signal.aborted) return;
+      setPipelineStep(recMode === "ai" ? "Recommending (AI)..." : "Recommending (Rules)...");
+      await mutations.runRecommendations.mutateAsync({
+        mode: recMode,
+        signal: controller.signal,
+      });
     } catch (err) {
-      setPipelineError(err);
+      if (err instanceof DataLintApiError && err.code === "request_canceled") {
+        setPipelineNotice("Analysis run canceled.");
+      } else {
+        setPipelineError(err);
+      }
     } finally {
+      if (pipelineAbortRef.current === controller) {
+        pipelineAbortRef.current = null;
+      }
       setPipelineStep(null);
     }
+  };
+
+  const cancelFullPipeline = () => {
+    pipelineAbortRef.current?.abort();
+    mutations.runRecommendations.reset();
+    setPipelineStep(null);
+    setPipelineNotice("Analysis run canceled.");
   };
 
   const copySha = async () => {
@@ -203,6 +232,11 @@ export default function DatasetWorkbenchPage() {
     ? (recommendationsQuery.data?.pagination.total_items ?? scopedRecs.length)
     : 0;
   const recsReady = recsCount > 0;
+  const isLargeDataset = Boolean(
+    activeVersion &&
+      (activeVersion.size_bytes >= 5 * 1024 * 1024 ||
+        activeVersion.row_count >= 50_000),
+  );
 
   return (
     <div className="space-y-5">
@@ -314,6 +348,41 @@ export default function DatasetWorkbenchPage() {
               <span>Compare</span>
             </Button>
 
+            <div
+              role="group"
+              aria-label="Recommendation engine for Run analysis"
+              className="inline-flex rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[12px]"
+            >
+              <button
+                type="button"
+                disabled={Boolean(pipelineStep)}
+                onClick={() => setRecMode("ai")}
+                className={cn(
+                  "rounded-[6px] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50",
+                  recMode === "ai"
+                    ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-[var(--shadow-xs)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                )}
+                title="AI recommendations: slower (up to 5 min timeout), much higher accuracy"
+              >
+                AI rec
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(pipelineStep)}
+                onClick={() => setRecMode("rules")}
+                className={cn(
+                  "rounded-[6px] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50",
+                  recMode === "rules"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                )}
+                title="Rule-based recommendations: faster, much lower accuracy"
+              >
+                Rule-based
+              </button>
+            </div>
+
             <Button
               onClick={() => void runFullPipeline()}
               disabled={Boolean(pipelineStep) || !isLatestVersion}
@@ -327,6 +396,18 @@ export default function DatasetWorkbenchPage() {
               <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{pipelineStep ?? "Run analysis"}</span>
             </Button>
+
+            {pipelineStep && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={cancelFullPipeline}
+                title="Cancel active analysis step"
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>Cancel</span>
+              </Button>
+            )}
 
             {confirmDelete ? (
               <div className="inline-flex items-center gap-1.5">
@@ -414,6 +495,16 @@ export default function DatasetWorkbenchPage() {
           ))}
         </div>
       </div>
+
+      {isLargeDataset && activeVersion && (
+        <div className="flex flex-wrap items-center gap-2 rounded-[var(--radius-card)] border border-[#fde68a] bg-[var(--status-warning-bg)] px-4 py-2.5 text-[12px] text-[var(--text-primary)]">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--status-warning)]" />
+          <span>
+            <strong>Large file ({formatNumber(activeVersion.row_count)} rows · {formatBytes(activeVersion.size_bytes)}):</strong>{" "}
+            AI reasoning and AI recommendations allow up to a 5-minute timeout and may still take a long time or fail/time out. Switch to <strong>Rule-based</strong> for instant results.
+          </span>
+        </div>
+      )}
 
       {!isLatestVersion && latestVersion && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-card)] border border-[#fde68a] bg-[var(--status-warning-bg)] px-4 py-2.5 text-[13px] text-[var(--text-primary)]">
@@ -590,6 +681,18 @@ export default function DatasetWorkbenchPage() {
             latestVersionNumber={latestVersion?.version_number}
             isLatestVersion={isLatestVersion}
             detectionsReady={detectionsReady}
+            recommendationMode={recMode}
+            onChangeRecommendationMode={setRecMode}
+            isAnalysisRunning={Boolean(pipelineStep)}
+            isLargeDataset={isLargeDataset}
+            datasetSummary={
+              activeVersion
+                ? {
+                    rowCount: activeVersion.row_count,
+                    sizeBytes: activeVersion.size_bytes,
+                  }
+                : undefined
+            }
             onInspectFinding={(findingId) =>
               setTab("findings", { finding: findingId, column: null })
             }

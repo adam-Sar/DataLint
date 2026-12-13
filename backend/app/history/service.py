@@ -19,11 +19,19 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.db.models.dataset import DatasetVersion
+from app.db.models.finding import Finding
 from app.db.models.history_comparison import HistoryComparison
 from app.db.models.profile import ColumnProfile, DatasetProfile
 from app.db.models.quality_score import QualityScore
 from app.db.repositories.history_comparisons import HistoryComparisonRepository
 from app.history.comparison import compare_schema
+from app.history.diff import (
+    MAX_DIFF_ROWS,
+    DiffStatusFilter,
+    VersionDiffResult,
+    compute_version_diff,
+    load_version_frame_for_diff,
+)
 from app.history.drift import (
     _CategoricalView,
     _NumericView,
@@ -41,7 +49,9 @@ from app.history.types import (
     SchemaDiff,
     ScoreDrift,
 )
+from app.ingestion.types import DatasetFormat
 from app.profiling.service import to_api_profile
+from app.storage.files import LocalFileStorage
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +143,132 @@ class HistoryService:
             raise VersionNotFoundError(dataset_id)
         versions = list[Any](self.session.scalars(self._versions_query(dataset_id)).all())
         return lineage_chain(dataset_id, versions)
+
+    def version_diff(
+        self,
+        dataset_id: UUID,
+        base_version_id: UUID,
+        target_version_id: UUID,
+        *,
+        key_columns: list[str] | None = None,
+        status_filter: DiffStatusFilter = "changed",
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[VersionDiffResult, dict[str, Any]]:
+        """Compute bounded row/cell/column diffs and findings delta between two versions."""
+        if base_version_id == target_version_id:
+            raise SameVersionComparisonError()
+        if not self._dataset_exists(dataset_id):
+            raise VersionNotFoundError(dataset_id)
+        base_version = self._version(dataset_id, base_version_id)
+        target_version = self._version(dataset_id, target_version_id)
+
+        storage = LocalFileStorage(self.settings.storage_path)
+        base_path = storage.path_for(base_version.storage_key)
+        target_path = storage.path_for(target_version.storage_key)
+        base_df, base_sampled = load_version_frame_for_diff(
+            base_path,
+            DatasetFormat(base_version.format),
+            infer_schema_length=self.settings.csv_infer_schema_length,
+            max_rows=MAX_DIFF_ROWS,
+        )
+        target_df, target_sampled = load_version_frame_for_diff(
+            target_path,
+            DatasetFormat(target_version.format),
+            infer_schema_length=self.settings.csv_infer_schema_length,
+            max_rows=MAX_DIFF_ROWS,
+        )
+        diff_result = compute_version_diff(
+            base_df,
+            target_df,
+            key_columns=key_columns,
+            status_filter=status_filter,
+            page=page,
+            page_size=page_size,
+            sampled=base_sampled or target_sampled,
+            sample_limit=MAX_DIFF_ROWS,
+        )
+        findings_delta = self._findings_delta(base_version_id, target_version_id)
+        return diff_result, findings_delta
+
+    def _findings_delta(self, base_version_id: UUID, target_version_id: UUID) -> dict[str, Any]:
+        base_rows = list(
+            self.session.scalars(
+                select(Finding).where(Finding.dataset_version_id == base_version_id)
+            ).all()
+        )
+        target_rows = list(
+            self.session.scalars(
+                select(Finding).where(Finding.dataset_version_id == target_version_id)
+            ).all()
+        )
+
+        def _sig(f: Finding) -> tuple[str, str | None, str]:
+            kind = f.kind.value if hasattr(f.kind, "value") else str(f.kind)
+            return (kind, f.column_name, f.metric)
+
+        base_map = {_sig(f): f for f in base_rows}
+        target_map = {_sig(f): f for f in target_rows}
+        all_keys = list(dict.fromkeys([*base_map.keys(), *target_map.keys()]))
+
+        items: list[dict[str, Any]] = []
+        resolved_count = 0
+        introduced_count = 0
+        persisting_count = 0
+        for key in all_keys:
+            b = base_map.get(key)
+            t = target_map.get(key)
+            kind, col_name, metric = key
+            if b is not None and t is None:
+                resolved_count += 1
+                items.append(
+                    {
+                        "status": "resolved",
+                        "kind": kind,
+                        "severity": b.severity.value if hasattr(b.severity, "value") else str(b.severity),
+                        "column_name": col_name,
+                        "metric": metric,
+                        "base_value": float(b.value) if b.value is not None else None,
+                        "target_value": None,
+                        "description": b.description,
+                    }
+                )
+            elif b is None and t is not None:
+                introduced_count += 1
+                items.append(
+                    {
+                        "status": "introduced",
+                        "kind": kind,
+                        "severity": t.severity.value if hasattr(t.severity, "value") else str(t.severity),
+                        "column_name": col_name,
+                        "metric": metric,
+                        "base_value": None,
+                        "target_value": float(t.value) if t.value is not None else None,
+                        "description": t.description,
+                    }
+                )
+            elif b is not None and t is not None:
+                persisting_count += 1
+                items.append(
+                    {
+                        "status": "persisting",
+                        "kind": kind,
+                        "severity": t.severity.value if hasattr(t.severity, "value") else str(t.severity),
+                        "column_name": col_name,
+                        "metric": metric,
+                        "base_value": float(b.value) if b.value is not None else None,
+                        "target_value": float(t.value) if t.value is not None else None,
+                        "description": t.description,
+                    }
+                )
+        rank = {"resolved": 0, "introduced": 1, "persisting": 2}
+        items.sort(key=lambda item: (rank.get(item["status"], 9), item["column_name"] or "", item["kind"]))
+        return {
+            "resolved_count": resolved_count,
+            "introduced_count": introduced_count,
+            "persisting_count": persisting_count,
+            "items": items,
+        }
 
     # ------------------------------------------------------------------
     # Helpers

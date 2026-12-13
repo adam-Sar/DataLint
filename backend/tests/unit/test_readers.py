@@ -105,3 +105,33 @@ def test_registry_dispatches_by_format(tmp_path: Path) -> None:
     assert registry.read(DatasetFormat.CSV, csv_path).row_count == 2
     with pytest.raises(Exception):  # noqa: B017
         registry.read(DatasetFormat.PARQUET, csv_path)
+
+
+def test_csv_reader_recovers_malformed_quotes_ragged_lines_and_semicolons(
+    tmp_path: Path,
+) -> None:
+    malformed = tmp_path / "malformed.csv"
+    malformed.write_text(
+        'id,name,amount\n'
+        '1,Alice,10.5\n'
+        '2,"Bob,20.0\n'
+        '3,Carol\n'
+        '4,Dan,40.0,extra_field\n'
+        '5,"Eve "quoted"",50.0\n',
+        encoding="utf-8",
+    )
+    metadata = CsvMetadataReader(infer_schema_length=10).read_metadata(malformed)
+    assert [c.name for c in metadata.columns] == ["id", "name", "amount"]
+    assert metadata.row_count >= 4
+
+    semicolon_csv = tmp_path / "semi.csv"
+    semicolon_csv.write_text("id;city;score\n1;Paris;10\n2;Lyon;20\n", encoding="utf-8")
+    semi_meta = CsvMetadataReader(infer_schema_length=10).read_metadata(semicolon_csv)
+    assert [c.name for c in semi_meta.columns] == ["id", "city", "score"]
+    assert semi_meta.row_count == 2
+
+    missing_hdr_csv = tmp_path / "partial_headers.csv"
+    missing_hdr_csv.write_text("id,,amount,\n1,Alice,10,US\n2,Bob,20,DE\n", encoding="utf-8")
+    missing_meta = CsvMetadataReader(infer_schema_length=10).read_metadata(missing_hdr_csv)
+    assert [c.name for c in missing_meta.columns] == ["id", "unnamed_col_2", "amount", "unnamed_col_4"]
+    assert missing_meta.row_count == 2

@@ -6,7 +6,7 @@ import shutil
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import UUID, uuid4
 
 import polars as pl
@@ -18,6 +18,7 @@ from app.core.config import Settings
 from app.db.models.dataset import Dataset, DatasetColumn, DatasetVersion
 from app.db.repositories.datasets import DatasetRepository
 from app.ingestion.exceptions import InvalidDatasetFileError
+from app.ingestion.readers.csv import scan_csv_resilient
 from app.ingestion.readers.registry import MetadataReaderRegistry
 from app.ingestion.types import DatasetFormat, DatasetVersionStatus, StagedUpload
 from app.ingestion.validators.files import DatasetFileValidator, normalize_original_filename
@@ -197,24 +198,28 @@ class DatasetService:
         *,
         page: int,
         page_size: int,
+        sort_by: str | None = None,
+        sort_dir: Literal["asc", "desc"] = "asc",
     ) -> tuple[DatasetVersion, list[str], list[dict[str, Any]]]:
         version, path = self.version_file_path(dataset_id, version_id)
         offset = (page - 1) * page_size
         fmt = DatasetFormat(version.format)
         try:
             if fmt is DatasetFormat.CSV:
-                lazy = pl.scan_csv(
+                lazy = scan_csv_resilient(
                     path,
-                    has_header=True,
                     infer_schema_length=self.settings.csv_infer_schema_length,
-                    try_parse_dates=True,
-                    encoding="utf8",
-                    ignore_errors=False,
                 )
             elif fmt is DatasetFormat.PARQUET:
                 lazy = pl.scan_parquet(path)
             else:  # pragma: no cover - guarded by DatasetFormat enum
                 raise InvalidDatasetFileError("unsupported_format")
+            schema_names = lazy.collect_schema().names()
+            if sort_by and sort_by in schema_names:
+                tie_breakers = [c for c in schema_names if c != sort_by][:3]
+                sort_cols = [sort_by, *tie_breakers]
+                desc_flags = [sort_dir == "desc", *[False] * len(tie_breakers)]
+                lazy = lazy.sort(by=sort_cols, descending=desc_flags, nulls_last=True)
             frame = lazy.slice(offset, page_size).collect()
         except (OSError, UnicodeError, pl.exceptions.PolarsError, ValueError) as exc:
             raise InvalidDatasetFileError("dataset_preview_failed") from exc

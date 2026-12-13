@@ -1,54 +1,15 @@
 """Deterministic recommendation rule engine.
 
-The rule engine maps the immutable finding rows to a small set
-of structured, preview-only recommendations. It never re-profiles
-data, never executes code on the dataset, and never calls an LLM.
-The mapping is intentionally simple and explainable: each finding kind
-is converted into one or more recommendations, with severity and
-confidence derived from the source finding's deterministic fields.
-
-Summary
--------
-
-For every persisted finding bound to the latest profile, the engine
-applies a per-kind rule:
-
-* ``missingness`` with severity ``critical`` / ``high`` (or value ``>=
- 0.8``) -> ``DROP_COLUMN`` (the column is too sparse to be useful).
-* ``missingness`` with severity ``medium`` -> ``IMPUTE_MISSING``
- with ``strategy=mean|median|mode`` chosen from the column's
- physical type.
-* ``missingness`` with severity ``low`` / ``info`` -> ``REVIEW``.
-* ``duplicates`` of any severity -> ``DROP_DUPLICATES``.
-* ``invalid_values`` of any severity -> ``CAST_TYPE`` (when
- the column type looks compatible) or ``REVIEW``.
-* ``outlier`` with severity ``critical`` / ``high`` -> ``CAP_OUTLIERS``
- at the configured threshold.
-* ``outlier`` with severity ``medium`` or lower -> ``REVIEW``.
-* ``cardinality`` of any severity -> ``GROUP_RARE_CATEGORICAL``.
-
-Each recommendation carries:
-
-* ``confidence`` = ``detection_confidence * data_error_confidence``
- using the documented helpers, bounded to ``[0, 1]``.
-* ``priority`` = an integer ordering signal derived from severity
- weight and confidence.
-* ``affected_columns`` / ``supporting_finding_ids`` = source pointers
- that let consumers audit the recommendation.
-
-The components JSONB stored alongside each run captures per-kind,
-per-severity, and per-finding contributions so the recommendation
-output is fully decomposable.
-
-Thresholds and weights live as constants below. Bump
-``RECOMMENDATION_FORMULA_VERSION`` whenever any of them change in a
-non-backward-compatible way.
+Maps persisted findings into concrete, dry-run-validatable recommendations
+(with multiple actionable alternatives where appropriate) and calibrated
+confidence scores.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
-from typing import Final
+from typing import Any, Final
 from uuid import UUID
 
 from app.detection.types import Finding, FindingKind, FindingSeverity
@@ -61,12 +22,9 @@ from app.recommendations.types import (
     RecommendationRun,
     RecommendationSeverity,
 )
-from app.scoring.formula import (
-    confidence_for,
-)
+from app.scoring.formula import confidence_for
 from app.scoring.types import FindingConfidence
 
-# Severity weight table used to derive priority consistently with score weights.
 SEVERITY_WEIGHTS: Final[dict[RecommendationSeverity, int]] = {
     RecommendationSeverity.CRITICAL: 100,
     RecommendationSeverity.HIGH: 75,
@@ -75,8 +33,6 @@ SEVERITY_WEIGHTS: Final[dict[RecommendationSeverity, int]] = {
     RecommendationSeverity.INFO: 5,
 }
 
-# Mapping from a finding kind to the recommendation kind the
-# rule engine produces. The keys mirror ``FindingKind.values``.
 _KIND_MAP: Final[dict[FindingKind, RecommendationKind]] = {
     FindingKind.MISSINGNESS: RecommendationKind.MISSINGNESS_TREATMENT,
     FindingKind.DUPLICATES: RecommendationKind.DUPLICATE_REMOVAL,
@@ -85,8 +41,6 @@ _KIND_MAP: Final[dict[FindingKind, RecommendationKind]] = {
     FindingKind.CARDINALITY: RecommendationKind.CARDINALITY_REDUCTION,
 }
 
-# Mapping from a finding severity to the recommendation
-# severity the rule engine records.
 _SEVERITY_MAP: Final[dict[FindingSeverity, RecommendationSeverity]] = {
     FindingSeverity.CRITICAL: RecommendationSeverity.CRITICAL,
     FindingSeverity.HIGH: RecommendationSeverity.HIGH,
@@ -95,26 +49,24 @@ _SEVERITY_MAP: Final[dict[FindingSeverity, RecommendationSeverity]] = {
     FindingSeverity.INFO: RecommendationSeverity.INFO,
 }
 
-# Tunable thresholds. All are documented in
-
 MISSING_DROP_VALUE_THRESHOLD: Final[float] = 0.80
 MISSING_DROP_SEVERITIES: Final[frozenset[RecommendationSeverity]] = frozenset(
-    {RecommendationSeverity.CRITICAL, RecommendationSeverity.HIGH}
+    {RecommendationSeverity.CRITICAL}
 )
 OUTLIER_CAP_SEVERITIES: Final[frozenset[RecommendationSeverity]] = frozenset(
-    {RecommendationSeverity.CRITICAL, RecommendationSeverity.HIGH}
+    {
+        RecommendationSeverity.CRITICAL,
+        RecommendationSeverity.HIGH,
+        RecommendationSeverity.MEDIUM,
+    }
 )
 
-# Numeric ``metric`` substrings that strongly suggest the column holds
-# numeric data and should be imputed with ``mean`` or ``median``.
 _NUMERIC_METRICS: Final[frozenset[str]] = frozenset(
     {"mean", "median", "std", "min", "max", "sum"}
 )
 
 
 def _supporting_ids(finding: Finding) -> tuple[UUID, ...]:
-    """Return ``(finding.id,)`` if the persisted UUID is set, else ``()``."""
-
     return (finding.id,) if finding.id is not None else ()
 
 
@@ -122,23 +74,27 @@ def _recommendation_severity_for(finding: Finding) -> RecommendationSeverity:
     severity = finding.severity
     if isinstance(severity, FindingSeverity):
         return _SEVERITY_MAP[severity]
-    # Defensive fallback for non-enum values (should never happen for
-    # persisted rows; kept for defensive unit tests).
     return _SEVERITY_MAP[FindingSeverity(str(severity))]  # type: ignore[unreachable]
 
 
 def _confidence(finding: Finding) -> FindingConfidence:
-    """Return the confidence for a finding."""
-
     return confidence_for(finding)
 
 
+def _calibrated_confidence(confidence: FindingConfidence) -> float:
+    """Combine detection and data-error confidences without collapsing to single digits."""
+
+    det = max(0.0, min(1.0, confidence.detection_confidence))
+    err = max(0.0, min(1.0, confidence.data_error_confidence))
+    if det >= 0.999 and err >= 0.999:
+        return 1.0
+    if det <= 0.0:
+        return round(max(0.35, 0.50 * err), 4)
+    blended = 0.50 * det + 0.50 * err
+    return round(max(0.55, min(1.0, blended)), 4)
+
+
 def _impute_strategy(finding: Finding) -> str:
-    """Pick an imputation strategy from column details or finding metric.
-
- Falls back to ``mode`` when column type is non-numeric or unknown.
- """
-
     physical_type = str(finding.details.get("physical_type") or "").lower()
     if any(tok in physical_type for tok in ("int", "float", "decimal")):
         return "median"
@@ -148,299 +104,509 @@ def _impute_strategy(finding: Finding) -> str:
     return "mode"
 
 
-def _build_missingness_recommendation(
-    finding: Finding,
-    *,
-    confidence: FindingConfidence,
-    priority: int,
-) -> Recommendation:
-    severity = _recommendation_severity_for(finding)
-    column = finding.column_name or "<dataset>"
-    if severity in MISSING_DROP_SEVERITIES or finding.value >= MISSING_DROP_VALUE_THRESHOLD:
-        operation_kind = OperationKind.DROP_COLUMN
-        title = f"Drop sparse column '{column}'"
-        rationale = (
-            f"Column '{column}' has a null rate of {finding.value:.4f}, which is above the "
-            f"safe operating threshold ({MISSING_DROP_VALUE_THRESHOLD:.2f}). Drop the column "
-            "after confirming no downstream consumer depends on it."
-        )
-        operation = RecommendationOperation(
-            kind=operation_kind,
-            params={"column": column, "strategy": "drop"},
-        )
-        return Recommendation(
-            kind=RecommendationKind.MISSINGNESS_TREATMENT,
-            severity=severity,
-            title=title,
-            rationale=rationale,
-            affected_columns=(column,),
-            supporting_finding_ids=_supporting_ids(finding),
-            confidence=round(confidence.detection_confidence * confidence.data_error_confidence, 4),
-            priority=priority,
-            operation=operation,
-        )
-    if severity is RecommendationSeverity.MEDIUM:
-        strategy = _impute_strategy(finding)
-        return Recommendation(
-            kind=RecommendationKind.MISSINGNESS_TREATMENT,
-            severity=severity,
-            title=f"Impute missing values in '{column}'",
-            rationale=(
-                f"Column '{column}' has a null rate of {finding.value:.4f}, exceeding the "
-                f"configured threshold ({finding.threshold:.4f}). Impute using '{strategy}' to "
-                "preserve row coverage while keeping the column usable."
-            ),
-            affected_columns=(column,),
-            supporting_finding_ids=_supporting_ids(finding),
-            confidence=round(
-                confidence.detection_confidence * confidence.data_error_confidence, 4
-            ),
-            priority=priority,
-            operation=RecommendationOperation(
-                kind=OperationKind.IMPUTE_MISSING,
-                params={"column": column, "strategy": strategy},
-            ),
-        )
-    return Recommendation(
-        kind=RecommendationKind.MISSINGNESS_TREATMENT,
-        severity=severity,
-        title=f"Review null rate for '{column}'",
-        rationale=(
-            f"Column '{column}' has a null rate of {finding.value:.4f}. The signal is mild "
-            "and may be intentional; review upstream sources before acting."
-        ),
-        affected_columns=(column,),
-        supporting_finding_ids=_supporting_ids(finding),
-        confidence=round(confidence.detection_confidence * confidence.data_error_confidence, 4),
-        priority=priority,
-        operation=RecommendationOperation(
-            kind=OperationKind.REVIEW,
-            params={"column": column, "reason": "low_severity_missingness"},
-        ),
-    )
-
-
-def _build_duplicates_recommendation(
-    finding: Finding,
-    *,
-    confidence: FindingConfidence,
-    priority: int,
-) -> Recommendation:
-    severity = _recommendation_severity_for(finding)
-    return Recommendation(
-        kind=RecommendationKind.DUPLICATE_REMOVAL,
-        severity=severity,
-        title="Drop exact duplicate rows",
-        rationale=(
-            f"Duplicate rate of {finding.value:.4f} exceeds the configured threshold "
-            f"({finding.threshold:.4f}). Drop exact duplicate rows in the new version "
-            "after confirming the rows are not slow-changing dimensions."
-        ),
-        affected_columns=("<dataset>",),
-        supporting_finding_ids=_supporting_ids(finding),
-        confidence=round(confidence.detection_confidence * confidence.data_error_confidence, 4),
-        priority=priority,
-        operation=RecommendationOperation(
-            kind=OperationKind.DROP_DUPLICATES,
-            params={"scope": "exact_rows"},
-        ),
-    )
-
-
-def _build_invalid_values_recommendation(
-    finding: Finding,
-    *,
-    confidence: FindingConfidence,
-    priority: int,
-) -> Recommendation:
-    severity = _recommendation_severity_for(finding)
-    column = finding.column_name or "<dataset>"
-    return Recommendation(
-        kind=RecommendationKind.DATA_QUALITY_FIX,
-        severity=severity,
-        title=f"Cast or normalize column '{column}'",
-        rationale=(
-            f"Column '{column}' reports {finding.value:.4f} invalid values above the "
-            f"configured threshold ({finding.threshold:.4f}). Cast to the documented "
-            "physical type or replace placeholders with NULL before re-running detection."
-        ),
-        affected_columns=(column,),
-        supporting_finding_ids=_supporting_ids(finding),
-        confidence=round(confidence.detection_confidence * confidence.data_error_confidence, 4),
-        priority=priority,
-        operation=RecommendationOperation(
-            kind=OperationKind.CAST_TYPE,
-            params={"column": column, "reason": "invalid_values"},
-        ),
-    )
-
-
-def _build_outlier_recommendation(
-    finding: Finding,
-    *,
-    confidence: FindingConfidence,
-    priority: int,
-) -> Recommendation:
-    severity = _recommendation_severity_for(finding)
-    column = finding.column_name or "<dataset>"
-    if severity in OUTLIER_CAP_SEVERITIES:
-        raw_upper = finding.details.get("p99") or finding.details.get("max_value")
-        cap_value = float(raw_upper) if raw_upper is not None else float(finding.threshold)
-        return Recommendation(
-            kind=RecommendationKind.OUTLIER_TREATMENT,
-            severity=severity,
-            title=f"Cap outliers in '{column}'",
-            rationale=(
-                f"Column '{column}' has an outlier signal of {finding.value:.4f}, above "
-                f"the configured threshold ({finding.threshold:.4f}). Cap values beyond "
-                f"{cap_value} to reduce extreme tail variance while preserving rows."
-            ),
-            affected_columns=(column,),
-            supporting_finding_ids=_supporting_ids(finding),
-            confidence=round(
-                confidence.detection_confidence * confidence.data_error_confidence, 4
-            ),
-            priority=priority,
-            operation=RecommendationOperation(
-                kind=OperationKind.CAP_OUTLIERS,
-                params={"column": column, "upper": cap_value, "threshold": cap_value},
-            ),
-        )
-    return Recommendation(
-        kind=RecommendationKind.OUTLIER_TREATMENT,
-        severity=severity,
-        title=f"Review outliers in '{column}'",
-        rationale=(
-            f"Column '{column}' has a moderate outlier signal ({finding.value:.4f}). "
-            "Outliers may be legitimate business values; review before capping."
-        ),
-        affected_columns=(column,),
-        supporting_finding_ids=_supporting_ids(finding),
-        confidence=round(confidence.detection_confidence * confidence.data_error_confidence, 4),
-        priority=priority,
-        operation=RecommendationOperation(
-            kind=OperationKind.REVIEW,
-            params={"column": column, "reason": "moderate_outliers"},
-        ),
-    )
-
-
-def _build_cardinality_recommendation(
-    finding: Finding,
-    *,
-    confidence: FindingConfidence,
-    priority: int,
-) -> Recommendation:
-    severity = _recommendation_severity_for(finding)
-    column = finding.column_name or "<dataset>"
-    distinct_count = finding.details.get("distinct_count")
-    non_null_count = finding.details.get("non_null_count")
-    is_near_unique = (
-        isinstance(distinct_count, (int, float))
-        and isinstance(non_null_count, (int, float))
-        and non_null_count > 0
-        and (distinct_count / non_null_count) >= 0.8
-    )
-    if is_near_unique:
-        return Recommendation(
-            kind=RecommendationKind.CARDINALITY_REDUCTION,
-            severity=severity,
-            title=f"Review unique / identifier column '{column}'",
-            rationale=(
-                f"Column '{column}' has mostly unique values ({int(distinct_count)}/"
-                f"{int(non_null_count)}). Verify whether it is an identifier or lookup key "
-                "before grouping values."
-            ),
-            affected_columns=(column,),
-            supporting_finding_ids=_supporting_ids(finding),
-            confidence=round(confidence.detection_confidence * confidence.data_error_confidence, 4),
-            priority=priority,
-            operation=RecommendationOperation(
-                kind=OperationKind.REVIEW,
-                params={"column": column, "reason": "high_cardinality_identifier_or_key"},
-            ),
-        )
-    return Recommendation(
-        kind=RecommendationKind.CARDINALITY_REDUCTION,
-        severity=severity,
-        title=f"Group rare categories in '{column}'",
-        rationale=(
-            f"Column '{column}' has a cardinality signal of {finding.value:.4f}, above "
-            f"the configured threshold ({finding.threshold:.4f}). Group rare categorical "
-            "values into an 'Other' bucket to stabilise downstream aggregates."
-        ),
-        affected_columns=(column,),
-        supporting_finding_ids=_supporting_ids(finding),
-        confidence=round(confidence.detection_confidence * confidence.data_error_confidence, 4),
-        priority=priority,
-        operation=RecommendationOperation(
-            kind=OperationKind.GROUP_RARE_CATEGORICAL,
-            params={"column": column, "min_count": 5},
-        ),
-    )
-
-
 def _priority_for(severity: RecommendationSeverity, confidence_value: float) -> int:
-    """Combine severity weight and confidence into a bounded integer priority."""
-
     base = SEVERITY_WEIGHTS[severity]
     bounded_confidence = max(0.0, min(1.0, confidence_value))
     return round(base * bounded_confidence)
 
 
-def build_recommendation(finding: Finding) -> Recommendation:
-    """Build a single deterministic recommendation for one finding.
+def _build_missingness_recommendations(
+    finding: Finding,
+    *,
+    confidence_value: float,
+    priority: int,
+) -> tuple[Recommendation, ...]:
+    severity = _recommendation_severity_for(finding)
+    column = finding.column_name or "<dataset>"
+    strategy = _impute_strategy(finding)
 
- Pure function: callers may pass any ``Finding`` (including values
- outside the persisted envelope) and the output is fully explained
- by the source finding.
- """
+    impute_rec = Recommendation(
+        kind=RecommendationKind.MISSINGNESS_TREATMENT,
+        severity=severity,
+        title=f"Impute missing values in '{column}' ({strategy})",
+        rationale=(
+            f"Column '{column}' has a null rate of {finding.value:.1%}, exceeding the "
+            f"threshold ({finding.threshold:.1%}). Fill NULL values using '{strategy}' "
+            "to preserve row coverage."
+        ),
+        affected_columns=(column,),
+        supporting_finding_ids=_supporting_ids(finding),
+        confidence=confidence_value,
+        priority=priority,
+        operation=RecommendationOperation(
+            kind=OperationKind.IMPUTE_MISSING,
+            params={"column": column, "strategy": strategy},
+        ),
+    )
+
+    if severity in MISSING_DROP_SEVERITIES or finding.value >= MISSING_DROP_VALUE_THRESHOLD:
+        drop_rec = Recommendation(
+            kind=RecommendationKind.MISSINGNESS_TREATMENT,
+            severity=severity,
+            title=f"Drop sparse column '{column}'",
+            rationale=(
+                f"Column '{column}' has a null rate of {finding.value:.1%}, above the "
+                f"safe threshold ({MISSING_DROP_VALUE_THRESHOLD:.0%}). Drop the column "
+                "if downstream consumers do not depend on it."
+            ),
+            affected_columns=(column,),
+            supporting_finding_ids=_supporting_ids(finding),
+            confidence=confidence_value,
+            priority=priority,
+            operation=RecommendationOperation(
+                kind=OperationKind.DROP_COLUMN,
+                params={"column": column, "strategy": "drop"},
+            ),
+        )
+        if finding.value < 0.95:
+            return (drop_rec, impute_rec)
+        return (drop_rec,)
+
+    if finding.value <= 0.35:
+        filter_rec = Recommendation(
+            kind=RecommendationKind.MISSINGNESS_TREATMENT,
+            severity=severity,
+            title=f"Drop rows where '{column}' is null",
+            rationale=(
+                f"Column '{column}' has {finding.value:.1%} missing values. If '{column}' "
+                "is required, remove rows where it is NULL instead of imputing."
+            ),
+            affected_columns=(column,),
+            supporting_finding_ids=_supporting_ids(finding),
+            confidence=round(max(0.50, confidence_value - 0.05), 4),
+            priority=max(1, priority - 5),
+            operation=RecommendationOperation(
+                kind=OperationKind.FILTER_ROWS,
+                params={
+                    "filters": [{"column": column, "op": "is_null"}],
+                    "action": "remove",
+                },
+            ),
+        )
+        return (impute_rec, filter_rec)
+
+    return (impute_rec,)
+
+
+def _build_duplicates_recommendations(
+    finding: Finding,
+    *,
+    confidence_value: float,
+    priority: int,
+) -> tuple[Recommendation, ...]:
+    severity = _recommendation_severity_for(finding)
+    if finding.column_name:
+        col = finding.column_name
+        return (
+            Recommendation(
+                kind=RecommendationKind.DUPLICATE_REMOVAL,
+                severity=severity,
+                title=f"Deduplicate rows by '{col}'",
+                rationale=(
+                    f"Duplicate values detected in '{col}' ({finding.value:.2%}). "
+                    f"Keep the first record per unique '{col}' value if '{col}' should be unique."
+                ),
+                affected_columns=(col,),
+                supporting_finding_ids=_supporting_ids(finding),
+                confidence=confidence_value,
+                priority=priority,
+                operation=RecommendationOperation(
+                    kind=OperationKind.DROP_DUPLICATES,
+                    params={
+                        "subset_columns": [col],
+                        "scope": "column_subset",
+                        "keep": "first",
+                    },
+                ),
+            ),
+        )
+    if finding.value <= 0.0:
+        return ()
+    return (
+        Recommendation(
+            kind=RecommendationKind.DUPLICATE_REMOVAL,
+            severity=severity,
+            title="Drop exact duplicate rows",
+            rationale=(
+                f"Duplicate rate of {finding.value:.1%} exceeds the configured threshold "
+                f"({finding.threshold:.1%}). Remove duplicate rows while keeping the first occurrence."
+            ),
+            affected_columns=("<dataset>",),
+            supporting_finding_ids=_supporting_ids(finding),
+            confidence=confidence_value,
+            priority=priority,
+            operation=RecommendationOperation(
+                kind=OperationKind.DROP_DUPLICATES,
+                params={"scope": "exact_rows", "keep": "first"},
+            ),
+        ),
+    )
+
+
+def _build_invalid_values_recommendations(
+    finding: Finding,
+    *,
+    confidence_value: float,
+    priority: int,
+) -> tuple[Recommendation, ...]:
+    severity = _recommendation_severity_for(finding)
+    column = finding.column_name or "<dataset>"
+    sentinels = finding.details.get("sentinels") or []
+
+    out: list[Recommendation] = []
+    if isinstance(sentinels, list) and sentinels:
+        mapping: dict[str, Any] = {}
+        for item in sentinels:
+            if isinstance(item, dict) and "value" in item:
+                mapping[str(item["value"])] = None
+        if mapping:
+            out.append(
+                Recommendation(
+                    kind=RecommendationKind.DATA_QUALITY_FIX,
+                    severity=severity,
+                    title=f"Replace placeholder strings with NULL in '{column}'",
+                    rationale=(
+                        f"Column '{column}' contains sentinel placeholders "
+                        f"({', '.join(repr(k) for k in list(mapping)[:4])}). Replace them with proper NULLs."
+                    ),
+                    affected_columns=(column,),
+                    supporting_finding_ids=_supporting_ids(finding),
+                    confidence=confidence_value,
+                    priority=priority,
+                    operation=RecommendationOperation(
+                        kind=OperationKind.REPLACE_VALUES,
+                        params={"column": column, "mapping": mapping, "case_sensitive": False},
+                    ),
+                )
+            )
+
+    out.append(
+        Recommendation(
+            kind=RecommendationKind.DATA_QUALITY_FIX,
+            severity=severity,
+            title=f"Normalize & cast column '{column}'",
+            rationale=(
+                f"Column '{column}' reports {finding.value:.2f} invalid placeholder signal "
+                f"above threshold ({finding.threshold:.2f}). Clean sentinels and cast column type."
+            ),
+            affected_columns=(column,),
+            supporting_finding_ids=_supporting_ids(finding),
+            confidence=confidence_value if not out else round(max(0.50, confidence_value - 0.05), 4),
+            priority=priority if not out else max(1, priority - 5),
+            operation=RecommendationOperation(
+                kind=OperationKind.CAST_TYPE,
+                params={"column": column, "reason": "invalid_values"},
+            ),
+        )
+    )
+    return tuple(out)
+
+
+def _build_outlier_recommendations(
+    finding: Finding,
+    *,
+    confidence_value: float,
+    priority: int,
+) -> tuple[Recommendation, ...]:
+    severity = _recommendation_severity_for(finding)
+    column = finding.column_name or "<dataset>"
+    if severity in OUTLIER_CAP_SEVERITIES:
+        raw_upper = finding.details.get("p99")
+        if raw_upper is None:
+            raw_upper = finding.details.get("max_value")
+        cap_value = float(raw_upper) if raw_upper is not None else float(finding.threshold)
+        raw_lower = finding.details.get("p01")
+        params: dict[str, Any] = {
+            "column": column,
+            "upper": cap_value,
+            "threshold": cap_value,
+        }
+        if raw_lower is not None:
+            params["lower"] = float(raw_lower)
+
+        cap_rec = Recommendation(
+            kind=RecommendationKind.OUTLIER_TREATMENT,
+            severity=severity,
+            title=f"Cap outliers in '{column}' at {cap_value:g}",
+            rationale=(
+                f"Column '{column}' has an outlier skew signal of {finding.value:.2f} "
+                f"(above {finding.threshold:.2f}). Winsorize values beyond {cap_value:g} "
+                "to stabilize numeric aggregates without dropping rows."
+            ),
+            affected_columns=(column,),
+            supporting_finding_ids=_supporting_ids(finding),
+            confidence=confidence_value,
+            priority=priority,
+            operation=RecommendationOperation(
+                kind=OperationKind.CAP_OUTLIERS,
+                params=params,
+            ),
+        )
+        if finding.details.get("p99") is not None:
+            remove_rec = Recommendation(
+                kind=RecommendationKind.OUTLIER_TREATMENT,
+                severity=severity,
+                title=f"Filter extreme upper outliers in '{column}' (> {cap_value:g})",
+                rationale=(
+                    f"Remove rows where '{column}' exceeds the 99th percentile ({cap_value:g}) "
+                    "if extreme tail entries represent invalid measurements."
+                ),
+                affected_columns=(column,),
+                supporting_finding_ids=_supporting_ids(finding),
+                confidence=round(max(0.50, confidence_value - 0.06), 4),
+                priority=max(1, priority - 6),
+                operation=RecommendationOperation(
+                    kind=OperationKind.FILTER_ROWS,
+                    params={
+                        "filters": [{"column": column, "op": "gt", "value": cap_value}],
+                        "action": "remove",
+                    },
+                ),
+            )
+            return (cap_rec, remove_rec)
+        return (cap_rec,)
+
+    return (
+        Recommendation(
+            kind=RecommendationKind.OUTLIER_TREATMENT,
+            severity=severity,
+            title=f"Review mild outliers in '{column}'",
+            rationale=(
+                f"Column '{column}' has a mild outlier signal ({finding.value:.4f}). "
+                "Review distribution before deciding whether to cap."
+            ),
+            affected_columns=(column,),
+            supporting_finding_ids=_supporting_ids(finding),
+            confidence=confidence_value,
+            priority=priority,
+            operation=RecommendationOperation(
+                kind=OperationKind.REVIEW,
+                params={"column": column, "reason": "mild_outliers"},
+            ),
+        ),
+    )
+
+
+_PROSE_COLUMN_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "title",
+        "headline",
+        "description",
+        "desc",
+        "summary",
+        "notes",
+        "note",
+        "comment",
+        "comments",
+        "body",
+        "text",
+        "content",
+        "message",
+        "bio",
+        "address",
+        "street",
+        "city",
+        "town",
+        "state",
+        "province",
+        "country",
+        "zip",
+        "postal_code",
+        "company",
+        "organization",
+        "first_name",
+        "last_name",
+        "full_name",
+        "name",
+        "phone",
+        "phone_1",
+        "phone_2",
+        "mobile",
+        "website",
+        "domain",
+        "url",
+        "link",
+        "slug",
+        "email",
+        "uuid",
+        "index",
+        "sku",
+        "code",
+    }
+)
+
+
+def _looks_like_identifier(column: str, finding: Finding) -> bool:
+    if finding.details.get("is_free_text"):
+        return True
+    mean_len = finding.details.get("mean_length")
+    if isinstance(mean_len, (int, float)) and mean_len >= 18.0:
+        return True
+
+    distinct_count = finding.details.get("distinct_count")
+    non_null_count = finding.details.get("non_null_count")
+    normalized = re.sub(r"[\s\-]+", "_", column.strip().lower())
+    is_prose_or_key = normalized in _PROSE_COLUMN_NAMES or normalized.endswith(
+        (
+            "_id",
+            "_uuid",
+            "_key",
+            "email",
+            "_title",
+            "_description",
+            "_notes",
+            "_text",
+            "_summary",
+            "_name",
+            "_city",
+            "_company",
+            "_phone",
+            "_address",
+            "_website",
+            "_url",
+        )
+    )
+    if is_prose_or_key:
+        return True
+    if isinstance(distinct_count, (int, float)) and distinct_count >= 100:
+        return True
+    if (
+        isinstance(distinct_count, (int, float))
+        and isinstance(non_null_count, (int, float))
+        and non_null_count > 0
+    ):
+        ratio = distinct_count / non_null_count
+        if ratio >= 0.60:
+            return True
+    return False
+
+
+def _build_cardinality_recommendations(
+    finding: Finding,
+    *,
+    confidence_value: float,
+    priority: int,
+) -> tuple[Recommendation, ...]:
+    severity = _recommendation_severity_for(finding)
+    column = finding.column_name or "<dataset>"
+    distinct_count = finding.details.get("distinct_count")
+    non_null_count = finding.details.get("non_null_count")
+
+    if _looks_like_identifier(column, finding):
+        return (
+            Recommendation(
+                kind=RecommendationKind.CARDINALITY_REDUCTION,
+                severity=severity,
+                title=f"Review unique / identifier column '{column}'",
+                rationale=(
+                    f"Column '{column}' has mostly unique values ({int(distinct_count or 0)}/"
+                    f"{int(non_null_count or 0)}). Verify it is a key before modifying."
+                ),
+                affected_columns=(column,),
+                supporting_finding_ids=_supporting_ids(finding),
+                confidence=confidence_value,
+                priority=priority,
+                operation=RecommendationOperation(
+                    kind=OperationKind.REVIEW,
+                    params={"column": column, "reason": "high_cardinality_identifier_or_key"},
+                ),
+            ),
+        )
+
+    group_rec = Recommendation(
+        kind=RecommendationKind.CARDINALITY_REDUCTION,
+        severity=severity,
+        title=f"Group rare categories in '{column}'",
+        rationale=(
+            f"Column '{column}' has high categorical spread ({finding.value:.1%}). "
+            "Group values occurring fewer than 5 times into 'Other' to reduce noise."
+        ),
+        affected_columns=(column,),
+        supporting_finding_ids=_supporting_ids(finding),
+        confidence=confidence_value,
+        priority=priority,
+        operation=RecommendationOperation(
+            kind=OperationKind.GROUP_RARE_CATEGORICAL,
+            params={"column": column, "min_count": 5, "bucket_label": "Other"},
+        ),
+    )
+
+    physical_type = str(finding.details.get("physical_type") or "").lower()
+    if "str" in physical_type or "utf8" in physical_type or not physical_type:
+        norm_rec = Recommendation(
+            kind=RecommendationKind.SCHEMA_NORMALIZATION,
+            severity=severity,
+            title=f"Trim & normalize text casing in '{column}'",
+            rationale=(
+                f"Trim leading/trailing spaces and normalize whitespace/casing in '{column}' "
+                "to merge accidental categorical duplicates."
+            ),
+            affected_columns=(column,),
+            supporting_finding_ids=_supporting_ids(finding),
+            confidence=round(max(0.50, confidence_value - 0.04), 4),
+            priority=max(1, priority - 4),
+            operation=RecommendationOperation(
+                kind=OperationKind.NORMALIZE_TEXT,
+                params={"column": column, "trim": True, "case": "none", "collapse_whitespace": True},
+            ),
+        )
+        return (group_rec, norm_rec)
+
+    return (group_rec,)
+
+
+def build_recommendations(finding: Finding) -> tuple[Recommendation, ...]:
+    """Build one or more deterministic actionable recommendations for a finding."""
 
     confidence = _confidence(finding)
     severity = _recommendation_severity_for(finding)
-    confidence_value = confidence.detection_confidence * confidence.data_error_confidence
+    confidence_value = _calibrated_confidence(confidence)
     priority = _priority_for(severity, confidence_value)
     kind = finding.kind
     if isinstance(kind, str):
         kind = FindingKind(kind)
     if kind is FindingKind.MISSINGNESS:
-        return _build_missingness_recommendation(
-            finding, confidence=confidence, priority=priority
+        return _build_missingness_recommendations(
+            finding, confidence_value=confidence_value, priority=priority
         )
     if kind is FindingKind.DUPLICATES:
-        return _build_duplicates_recommendation(
-            finding, confidence=confidence, priority=priority
+        return _build_duplicates_recommendations(
+            finding, confidence_value=confidence_value, priority=priority
         )
     if kind is FindingKind.INVALID_VALUES:
-        return _build_invalid_values_recommendation(
-            finding, confidence=confidence, priority=priority
+        return _build_invalid_values_recommendations(
+            finding, confidence_value=confidence_value, priority=priority
         )
     if kind is FindingKind.OUTLIER:
-        return _build_outlier_recommendation(
-            finding, confidence=confidence, priority=priority
+        return _build_outlier_recommendations(
+            finding, confidence_value=confidence_value, priority=priority
         )
     if kind is FindingKind.CARDINALITY:
-        return _build_cardinality_recommendation(
-            finding, confidence=confidence, priority=priority
+        return _build_cardinality_recommendations(
+            finding, confidence_value=confidence_value, priority=priority
         )
-    # Defensive default: unknown kinds are treated as review-only.
-    # ``FindingKind`` is the only expected runtime value (Finding.kind
-    # is typed ``FindingKind``) so mypy considers this branch
-    # unreachable; keep it for future enum additions.
-    return Recommendation(  # type: ignore[unreachable]
-        kind=RecommendationKind.PIPELINE_REVIEW,
-        severity=severity,
-        title="Review unsupported finding",
-        rationale=f"Finding kind '{finding.kind}' is not supported by the rule engine.",
-        affected_columns=(finding.column_name or "<dataset>",),
-        supporting_finding_ids=_supporting_ids(finding),
-        confidence=round(confidence_value, 4),
-        priority=priority,
-        operation=RecommendationOperation(
-            kind=OperationKind.REVIEW,
-            params={"reason": "unsupported_finding_kind"},
+    return (  # type: ignore[unreachable]
+        Recommendation(
+            kind=RecommendationKind.PIPELINE_REVIEW,
+            severity=severity,
+            title="Review unsupported finding",
+            rationale=f"Finding kind '{finding.kind}' is not supported by the rule engine.",
+            affected_columns=(finding.column_name or "<dataset>",),
+            supporting_finding_ids=_supporting_ids(finding),
+            confidence=confidence_value,
+            priority=priority,
+            operation=RecommendationOperation(
+                kind=OperationKind.REVIEW,
+                params={"reason": "unsupported_finding_kind"},
+            ),
         ),
     )
+
+
+def build_recommendation(finding: Finding) -> Recommendation:
+    """Build the primary deterministic recommendation for one finding."""
+
+    return build_recommendations(finding)[0]
 
 
 def compute_recommendation_run(
@@ -450,26 +616,20 @@ def compute_recommendation_run(
     findings: Iterable[Finding],
     max_recommendations: int | None = None,
 ) -> RecommendationRun:
-    """Run the deterministic rule engine over an immutable finding batch.
-
- The result is a frozen ``RecommendationRun`` ready for persistence.
- The function is pure: callers pass the finding ids verbatim and the
- engine produces a stable, explainable output.
- """
+    """Run the deterministic rule engine over an immutable finding batch."""
 
     materialised = tuple(findings)
     recommendations: list[Recommendation] = []
     by_kind: dict[str, int] = {}
     by_severity: dict[str, int] = {}
     for finding in materialised:
-        rec = build_recommendation(finding)
-        recommendations.append(rec)
-        kind_value = rec.kind.value if hasattr(rec.kind, "value") else str(rec.kind)
-        by_kind[kind_value] = by_kind.get(kind_value, 0) + 1
-        severity_value = rec.severity.value if hasattr(rec.severity, "value") else str(rec.severity)
-        by_severity[severity_value] = by_severity.get(severity_value, 0) + 1
+        for rec in build_recommendations(finding):
+            recommendations.append(rec)
+            kind_value = rec.kind.value if hasattr(rec.kind, "value") else str(rec.kind)
+            by_kind[kind_value] = by_kind.get(kind_value, 0) + 1
+            severity_value = rec.severity.value if hasattr(rec.severity, "value") else str(rec.severity)
+            by_severity[severity_value] = by_severity.get(severity_value, 0) + 1
     if max_recommendations is not None and len(recommendations) > max_recommendations:
-        # Stable ordering: highest priority first, then original order.
         recommendations.sort(key=lambda item: (-item.priority, item.title))
         recommendations = recommendations[:max_recommendations]
     return RecommendationRun(
@@ -489,5 +649,6 @@ __all__ = [
     "OUTLIER_CAP_SEVERITIES",
     "SEVERITY_WEIGHTS",
     "build_recommendation",
+    "build_recommendations",
     "compute_recommendation_run",
 ]

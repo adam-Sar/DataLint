@@ -43,11 +43,12 @@ def test_normalize_filename_rejects_bad_values(value: str | None) -> None:
 
 def test_validate_column_names_rejects_duplicates_and_blanks() -> None:
     validate_column_names(["id", "name", "country"])
+    validate_column_names(["id", "   ", "country"])
     with pytest.raises(InvalidDatasetFileError) as exc:
         validate_column_names(["id", "id"])
     assert exc.value.details and exc.value.details["reason"] == "duplicate_column_names"
     with pytest.raises(InvalidDatasetFileError) as exc:
-        validate_column_names(["id", "   "])
+        validate_column_names(["", "   "])
     assert exc.value.details and exc.value.details["reason"] == "blank_column_name"
 
 

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 
 import polars as pl
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.recommendations.exceptions import InvalidRecommendationStateError
 from app.recommendations.types import OperationKind
@@ -107,6 +108,26 @@ class FillConditionalParams(BaseModel):
     new_value: Any = None
 
 
+class SqlValidationCheck(BaseModel):
+    """AI-prepared post-transform verification query evaluated against the transformed frame."""
+
+    name: str = Field(min_length=2, max_length=120)
+    sql: str = Field(min_length=6, max_length=2000)
+    expect: Literal["zero_violations", "zero_rows", "non_empty"] = "zero_violations"
+
+    @field_validator("sql")
+    @classmethod
+    def _validate_check_sql(cls, value: str) -> str:
+        return validate_safe_sql(value)
+
+
+class SqlTransformParams(BaseModel):
+    sql: str = Field(min_length=10, max_length=10_000)
+    validation_checks: list[SqlValidationCheck] | None = None
+    expected_columns: list[str] | None = None
+    expected_row_change: Literal["preserve", "reduce", "expand", "any"] | None = None
+
+
 class ReviewParams(BaseModel):
     column: str | None = None
     reason: str = "manual_review"
@@ -123,6 +144,7 @@ _PARAM_SCHEMAS: dict[OperationKind, type[BaseModel]] = {
     OperationKind.NORMALIZE_TEXT: NormalizeTextParams,
     OperationKind.FILTER_ROWS: FilterRowsParams,
     OperationKind.FILL_CONDITIONAL: FillConditionalParams,
+    OperationKind.SQL_TRANSFORM: SqlTransformParams,
     OperationKind.REVIEW: ReviewParams,
 }
 
@@ -245,6 +267,49 @@ def json_safe_value(value: Any) -> Any:
     return value
 
 
+_FORBIDDEN_SQL_RE = re.compile(
+    r"\b(DROP|DELETE|INSERT|UPDATE|ALTER|CREATE|ATTACH|DETACH|COPY|PRAGMA|TRUNCATE|GRANT|REVOKE|EXEC|CALL)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_sql_literals(sql: str) -> str:
+    """Remove single-quoted string literals so keyword checks only inspect SQL syntax."""
+
+    return re.sub(r"'(?:''|[^'])*'", "''", sql)
+
+
+def validate_safe_sql(sql: str) -> str:
+    """Ensure SQL is a single read-only SELECT / WITH query against the ``dataset`` table."""
+
+    cleaned = sql.strip().rstrip(";").strip()
+    if not cleaned:
+        raise InvalidRecommendationStateError("empty_sql")
+    stripped = _strip_sql_literals(cleaned)
+    if ";" in stripped:
+        raise InvalidRecommendationStateError("multi_statement_sql_forbidden")
+    if _FORBIDDEN_SQL_RE.search(stripped):
+        raise InvalidRecommendationStateError("mutating_sql_forbidden")
+    leading = stripped.lstrip("(").strip().upper()
+    if not (leading.startswith("SELECT") or leading.startswith("WITH")):
+        raise InvalidRecommendationStateError("sql_must_be_select")
+    return cleaned
+
+
+def execute_sql_transform(frame: pl.DataFrame, sql: str) -> pl.DataFrame:
+    """Execute a safe Polars SQL SELECT query against ``dataset`` and return the new frame."""
+
+    cleaned = validate_safe_sql(sql)
+    try:
+        ctx = pl.SQLContext(dataset=frame, eager=True)
+        result = ctx.execute(cleaned)
+    except Exception as exc:
+        raise InvalidRecommendationStateError(f"sql_execution_failed: {exc}") from exc
+    if not isinstance(result, pl.DataFrame) or result.width == 0:
+        raise InvalidRecommendationStateError("sql_returned_no_columns")
+    return result
+
+
 def compute_sample_diffs(
     before: pl.DataFrame,
     after: pl.DataFrame,
@@ -292,22 +357,61 @@ def compute_sample_diffs(
         except pl.exceptions.PolarsError:
             return diffs
 
-    # Cell-level modification diff across aligned row count.
+    # Cell-level / schema / order modification diff across aligned row count.
     if after.height == before.height:
+        common_cols = [c for c in before_cols if c in after_cols]
+        removed_cols = [c for c in before_cols if c not in after_cols]
+        added_cols = [c for c in after_cols if c not in before_cols]
+        dtype_changed = [c for c in common_cols if str(before.schema[c]) != str(after.schema[c])]
         compare_cols = [c for c in (list(focus_columns) or before_cols) if c in after_cols]
-        b_rows = before.select(compare_cols).to_dicts()
-        a_rows = after.select(compare_cols).to_dicts()
-        for idx, (b_row, a_row) in enumerate(zip(b_rows, a_rows, strict=False)):
-            changed_cols = [c for c in compare_cols if b_row.get(c) != a_row.get(c)]
-            if not changed_cols:
-                continue
+        if compare_cols:
+            b_rows = before.select(compare_cols).to_dicts()
+            a_rows = after.select(compare_cols).to_dicts()
+            for idx, (b_row, a_row) in enumerate(zip(b_rows, a_rows, strict=False)):
+                changed_cols = [c for c in compare_cols if b_row.get(c) != a_row.get(c)]
+                if not changed_cols:
+                    continue
+                b_full = before.slice(idx, 1).to_dicts()[0]
+                a_full = after.slice(idx, 1).to_dicts()[0]
+                b_pick = list(dict.fromkeys([*changed_cols[:4], *removed_cols[:2]]))[:5]
+                a_pick = list(dict.fromkeys([*changed_cols[:4], *added_cols[:2]]))[:5]
+                diffs.append(
+                    {
+                        "row_index": idx + 1,
+                        "before": {c: json_safe_value(b_full.get(c)) for c in b_pick},
+                        "after": {c: json_safe_value(a_full.get(c)) for c in a_pick},
+                    }
+                )
+                if len(diffs) >= max_diffs:
+                    break
+        if not diffs and (removed_cols or added_cols or dtype_changed or not before.equals(after)):
+            b_pick = list(dict.fromkeys([*removed_cols, *before_cols]))[:4]
+            a_pick = list(dict.fromkeys([*added_cols, *after_cols]))[:4]
+            b_rows = before.select(b_pick).head(max_diffs).to_dicts()
+            a_rows = after.select(a_pick).head(max_diffs).to_dicts()
+            for idx, (b_row, a_row) in enumerate(zip(b_rows, a_rows, strict=False)):
+                diffs.append(
+                    {
+                        "row_index": idx + 1,
+                        "before": {c: json_safe_value(b_row.get(c)) for c in b_pick},
+                        "after": {c: json_safe_value(a_row.get(c)) for c in a_pick},
+                    }
+                )
+        return diffs
+
+    # Row-expanding transforms (e.g., UNNEST / JOIN / SQL expansion).
+    if after.height > before.height:
+        b_pick = before_cols[:4]
+        a_pick = after_cols[:4]
+        b_rows = before.select(b_pick).head(max_diffs).to_dicts()
+        a_rows = after.select(a_pick).head(max_diffs).to_dicts()
+        for idx, a_row in enumerate(a_rows):
+            b_row = b_rows[idx] if idx < len(b_rows) else {}
             diffs.append(
                 {
                     "row_index": idx + 1,
-                    "before": {c: json_safe_value(b_row.get(c)) for c in changed_cols[:5]},
-                    "after": {c: json_safe_value(a_row.get(c)) for c in changed_cols[:5]},
+                    "before": {c: json_safe_value(b_row.get(c)) for c in b_pick} if b_row else {},
+                    "after": {c: json_safe_value(a_row.get(c)) for c in a_pick},
                 }
             )
-            if len(diffs) >= max_diffs:
-                break
     return diffs

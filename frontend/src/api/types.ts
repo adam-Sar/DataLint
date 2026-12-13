@@ -359,6 +359,88 @@ export interface HistoryComparisonListResponse {
   pagination: Pagination;
 }
 
+export type DiffRowStatus = "added" | "removed" | "modified" | "unchanged";
+export type DiffStatusFilter = "all" | DiffRowStatus | "changed";
+
+export interface ValueTransitionResponse {
+  from_value: unknown;
+  to_value: unknown;
+  count: number;
+}
+
+export interface ColumnChangeResponse {
+  column: string;
+  change_type: "shared" | "added" | "removed";
+  base_dtype: string | null;
+  target_dtype: string | null;
+  nulls_base: number;
+  nulls_target: number;
+  nulls_delta: number;
+  distinct_base: number;
+  distinct_target: number;
+  modified_cells_count: number;
+  top_transitions: ValueTransitionResponse[];
+}
+
+export interface RowDiffItemResponse {
+  status: DiffRowStatus;
+  key: Record<string, unknown> | null;
+  base_row_index: number | null;
+  target_row_index: number | null;
+  changed_columns: string[];
+  cell_diffs: Record<string, { before?: unknown; after?: unknown }>;
+  base_row: Record<string, unknown> | null;
+  target_row: Record<string, unknown> | null;
+}
+
+export interface DiffSummaryResponse {
+  base_rows: number;
+  target_rows: number;
+  row_delta: number;
+  added_rows: number;
+  removed_rows: number;
+  modified_rows: number;
+  unchanged_rows: number;
+  changed_cells: number;
+  sampled: boolean;
+  sample_limit: number;
+}
+
+export interface FindingDeltaItemResponse {
+  status: "resolved" | "introduced" | "persisting";
+  kind: string;
+  severity: string;
+  column_name: string | null;
+  metric: string;
+  base_value: number | null;
+  target_value: number | null;
+  description: string;
+}
+
+export interface FindingsDeltaResponse {
+  resolved_count: number;
+  introduced_count: number;
+  persisting_count: number;
+  items: FindingDeltaItemResponse[];
+}
+
+export interface VersionDiffResponse {
+  dataset_id: string;
+  base_version_id: string;
+  target_version_id: string;
+  mode: "keyed" | "sequence";
+  key_columns: string[];
+  suggested_key_columns: string[];
+  base_columns: string[];
+  target_columns: string[];
+  shared_columns: string[];
+  summary: DiffSummaryResponse;
+  column_changes: ColumnChangeResponse[];
+  findings_delta: FindingsDeltaResponse;
+  rows: RowDiffItemResponse[];
+  pagination: Pagination;
+}
+
 export interface LineageEdgeResponse {
   dataset_id: string;
   from_version_id: string;
@@ -430,7 +512,10 @@ export type OperationKindLiteral =
   | "normalize_text"
   | "filter_rows"
   | "fill_conditional"
+  | "sql_transform"
   | "review";
+
+export type RecommendationRunMode = "ai" | "rules" | "auto";
 
 export interface RecommendationOperationResponse {
   kind: OperationKindLiteral;

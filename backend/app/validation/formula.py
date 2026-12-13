@@ -43,7 +43,7 @@ exhaust the API worker's memory during a validation preview.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -74,6 +74,8 @@ class ValidationPreview:
 
     status: ValidationStatus
     impact: ValidationImpact
+    checks: tuple[dict[str, Any], ...] = ()
+    schema_changes: dict[str, Any] = field(default_factory=dict)
 
 
 def _safe_read_csv(path: Path, sample_size: int) -> Any:
@@ -85,11 +87,15 @@ def _safe_read_csv(path: Path, sample_size: int) -> Any:
  """
 
     import polars as pl  # local import to keep the module lazy-friendly
+    from app.ingestion.readers.csv import read_csv_resilient
 
     try:
-        scan = pl.scan_csv(str(path), infer_schema_length=min(1000, sample_size))
-        frame = scan.head(sample_size).collect()
-    except (OSError, pl.ComputeError, pl.NoDataError, ValueError) as exc:
+        frame = read_csv_resilient(
+            path,
+            infer_schema_length=min(1000, sample_size),
+            n_rows=sample_size,
+        )
+    except (OSError, UnicodeError, pl.exceptions.PolarsError, ValueError) as exc:
         logger.warning(
             "validation_preview_read_failed",
             extra={
@@ -493,9 +499,235 @@ def _attach_sample_diffs(
                 unexpected_side_effects=preview.impact.unexpected_side_effects,
                 sample_diffs=tuple(diffs),
             ),
+            checks=preview.checks,
+            schema_changes=preview.schema_changes,
         )
     except Exception:
         return preview
+
+
+def _run_sql_validation_check(
+    check: dict[str, Any],
+    *,
+    before: Any,
+    after: Any,
+) -> dict[str, Any]:
+    import polars as pl
+    from app.recommendations.operations import validate_safe_sql
+
+    name = str(check.get("name") or "SQL check")
+    raw_sql = str(check.get("sql") or "")
+    expect = str(check.get("expect") or "zero_violations")
+    try:
+        clean_sql = validate_safe_sql(raw_sql)
+        ctx = pl.SQLContext(dataset=after, after=after, before=before, eager=True)
+        res = ctx.execute(clean_sql)
+    except Exception as exc:
+        return {
+            "name": name,
+            "sql": raw_sql,
+            "expect": expect,
+            "passed": False,
+            "observed": None,
+            "detail": f"Check query failed: {exc}",
+            "kind": "ai_sql",
+        }
+
+    observed: Any = res.height
+    passed = True
+    if expect == "zero_rows":
+        passed = res.height == 0
+        detail = f"{res.height} matching violation row(s)"
+    elif expect == "non_empty":
+        if res.height == 1 and res.width == 1 and isinstance(res.item(0, 0), (int, float)):
+            observed = int(res.item(0, 0)) if isinstance(res.item(0, 0), int) else float(res.item(0, 0))
+            passed = observed > 0
+            detail = f"Observed count = {observed}"
+        else:
+            passed = res.height > 0
+            detail = f"Returned {res.height} row(s)"
+    else:  # zero_violations
+        if res.height == 0:
+            observed = 0
+            passed = True
+            detail = "0 violations found"
+        elif res.height == 1 and isinstance(res.item(0, 0), (int, float)):
+            val = res.item(0, 0)
+            observed = int(val) if isinstance(val, int) else float(val)
+            passed = observed == 0
+            detail = f"Observed {observed} violation(s)"
+        else:
+            observed = res.height
+            passed = False
+            detail = f"Returned {res.height} non-empty violation row(s)"
+
+    return {
+        "name": name,
+        "sql": clean_sql,
+        "expect": expect,
+        "passed": passed,
+        "observed": observed,
+        "detail": detail,
+        "kind": "ai_sql",
+    }
+
+
+def _evaluate_sql_preview(
+    *,
+    pl_frame: Any,
+    transformed: Any,
+    params: dict[str, Any],
+    recommendation: Recommendation,
+    diffs: list[dict[str, Any]],
+) -> ValidationPreview:
+    import polars as pl
+
+    before_cols = list(pl_frame.columns)
+    after_cols = list(transformed.columns)
+    common_cols = [c for c in before_cols if c in after_cols]
+    added_cols = [c for c in after_cols if c not in before_cols]
+    removed_cols = [c for c in before_cols if c not in after_cols]
+    type_changes = [
+        {"column": c, "before": str(pl_frame.schema[c]), "after": str(transformed.schema[c])}
+        for c in common_cols
+        if str(pl_frame.schema[c]) != str(transformed.schema[c])
+    ]
+    schema_changes = {
+        "before_columns": before_cols,
+        "after_columns": after_cols,
+        "added_columns": added_cols,
+        "removed_columns": removed_cols,
+        "type_changes": type_changes,
+    }
+
+    row_delta = abs(pl_frame.height - transformed.height)
+    changed_cells = row_delta
+    if pl_frame.height == transformed.height and pl_frame.height > 0:
+        if common_cols:
+            changed_mask: pl.Series | None = None
+            for c in common_cols:
+                b_s = pl_frame[c].cast(pl.String, strict=False).fill_null("__NULL__")
+                a_s = transformed[c].cast(pl.String, strict=False).fill_null("__NULL__")
+                col_diff = b_s != a_s
+                changed_mask = col_diff if changed_mask is None else (changed_mask | col_diff)
+            changed_cells = int(changed_mask.sum()) if changed_mask is not None else 0
+        if changed_cells == 0 and (
+            before_cols != after_cols or type_changes or not pl_frame.equals(transformed)
+        ):
+            changed_cells = pl_frame.height
+
+    checks: list[dict[str, Any]] = [
+        {
+            "name": "SQL dry-run executes cleanly",
+            "passed": True,
+            "detail": f"Output: {transformed.height} row(s) x {transformed.width} col(s)",
+            "kind": "builtin",
+        }
+    ]
+    side_effects: list[str] = []
+
+    if added_cols or removed_cols or type_changes:
+        parts: list[str] = []
+        if removed_cols:
+            parts.append(f"removed {', '.join(removed_cols[:4])}")
+        if added_cols:
+            parts.append(f"added {', '.join(added_cols[:4])}")
+        if type_changes:
+            parts.append(
+                "retyped "
+                + ", ".join(f"{t['column']} ({t['before']} -> {t['after']})" for t in type_changes[:4])
+            )
+        checks.append(
+            {
+                "name": "Schema & column transform",
+                "passed": True,
+                "detail": "; ".join(parts),
+                "kind": "builtin",
+            }
+        )
+
+    if transformed.height == 0:
+        side_effects.append("empty_dataset_after_sql")
+        checks.append(
+            {
+                "name": "Non-empty output",
+                "passed": False,
+                "detail": "SQL transform returned 0 rows.",
+                "kind": "builtin",
+            }
+        )
+
+    expected_cols = [c for c in (params.get("expected_columns") or []) if isinstance(c, str)]
+    if expected_cols:
+        missing = [c for c in expected_cols if c not in after_cols]
+        passed_cols = len(missing) == 0
+        checks.append(
+            {
+                "name": "Expected output columns present",
+                "passed": passed_cols,
+                "detail": (
+                    f"All {len(expected_cols)} expected column(s) present."
+                    if passed_cols
+                    else f"Missing expected column(s): {', '.join(missing)}"
+                ),
+                "kind": "ai_expectation",
+            }
+        )
+        if not passed_cols:
+            side_effects.append(f"missing_expected_columns:{','.join(missing)}")
+
+    expected_row_change = params.get("expected_row_change")
+    if expected_row_change in {"preserve", "reduce", "expand"}:
+        if expected_row_change == "preserve":
+            row_ok = transformed.height == pl_frame.height
+            row_detail = f"Preserved {transformed.height}/{pl_frame.height} rows"
+        elif expected_row_change == "reduce":
+            row_ok = transformed.height < pl_frame.height
+            row_detail = f"Reduced rows from {pl_frame.height} to {transformed.height}"
+        else:
+            row_ok = transformed.height > pl_frame.height
+            row_detail = f"Expanded rows from {pl_frame.height} to {transformed.height}"
+        checks.append(
+            {
+                "name": f"Row count rule ({expected_row_change})",
+                "passed": row_ok,
+                "detail": row_detail,
+                "kind": "ai_expectation",
+            }
+        )
+        if not row_ok:
+            side_effects.append(f"row_change_mismatch:{expected_row_change}")
+
+    for raw_check in params.get("validation_checks") or []:
+        if not isinstance(raw_check, dict):
+            continue
+        result = _run_sql_validation_check(raw_check, before=pl_frame, after=transformed)
+        checks.append(result)
+        if not result["passed"]:
+            side_effects.append(f"check_failed:{result['name']}")
+
+    passed_count = sum(1 for c in checks if c["passed"])
+    total_count = len(checks)
+    status = ValidationStatus.WARNING if side_effects else ValidationStatus.VALID
+    check_summary = f" Verified {passed_count}/{total_count} check(s)."
+    return ValidationPreview(
+        status=status,
+        impact=ValidationImpact(
+            affected_rows=changed_cells,
+            affected_columns=tuple(
+                recommendation.affected_columns or added_cols or removed_cols or transformed.columns[:5]
+            ),
+            summary=(
+                f"SQL transform produces {transformed.height} row(s) x {transformed.width} col(s) "
+                f"(from {pl_frame.height} x {pl_frame.width}; {changed_cells} row(s) affected)."
+                f"{check_summary}"
+            ),
+            unexpected_side_effects=tuple(dict.fromkeys(side_effects)),
+            sample_diffs=tuple(diffs),
+        ),
+        checks=tuple(checks),
+        schema_changes=schema_changes,
+    )
 
 
 def _preview_polars_operation(
@@ -540,7 +772,18 @@ def _preview_polars_operation(
     if not focus:
         focus = [f.get("column", "") for f in (params.get("filters") or []) if isinstance(f, dict)]
         focus = [c for c in focus if c]
+    if op.kind is RecommendationOperationKind.SQL_TRANSFORM:
+        focus = list(dict.fromkeys([*(recommendation.affected_columns or ()), *focus]))
     diffs = compute_sample_diffs(pl_frame, transformed, focus_columns=focus, max_diffs=5)
+
+    if op.kind is RecommendationOperationKind.SQL_TRANSFORM:
+        return _evaluate_sql_preview(
+            pl_frame=pl_frame,
+            transformed=transformed,
+            params=params,
+            recommendation=recommendation,
+            diffs=diffs,
+        )
 
     if op.kind is RecommendationOperationKind.FILTER_ROWS:
         removed = max(pl_frame.height - transformed.height, 0)
@@ -621,6 +864,7 @@ def preview_recommendation(
         RecommendationOperationKind.NORMALIZE_TEXT,
         RecommendationOperationKind.FILTER_ROWS,
         RecommendationOperationKind.FILL_CONDITIONAL,
+        RecommendationOperationKind.SQL_TRANSFORM,
     }:
         return _preview_polars_operation(recommendation, frame=frame)
     if operation_kind is RecommendationOperationKind.REVIEW:

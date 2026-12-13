@@ -7,14 +7,16 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.agent.graph import build_gemini_chat_model, run_agent_chat_turn
+from app.agent.graph import _extract_text, build_gemini_chat_model, run_agent_chat_turn
 from app.agent.tools import (
     AgentRunAccumulator,
     build_agent_context_summary,
     build_agent_tools,
+    build_raw_dataset_dossier,
 )
 from app.ai.exceptions import ProviderError
 from app.core.config import Settings
@@ -302,11 +304,48 @@ class AgentService:
         dataset_id: UUID,
         version_id: UUID,
     ) -> list[Recommendation]:
-        """Run a one-shot LangGraph audit turn to propose contextual recommendations."""
+        """Run free-form LLM reasoning on real CSV samples followed by SQL-verified tool persistence."""
 
         provider_name, model_name, chat_model = self._resolve_model()
         if chat_model is None:
             return []
+
+        independent_memo = ""
+        if self._chat_model_override is None:
+            dossier = build_raw_dataset_dossier(
+                self.session,
+                settings=self.settings,
+                owner_id=owner_id,
+                dataset_id=dataset_id,
+                version_id=version_id,
+                sample_rows_count=25,
+            )
+            stage1_system = (
+                "You are a principal data engineer reading a real CSV dataset directly for a user.\n"
+                "Think deeply and practically from first principles—do NOT follow rigid thresholds or generic boilerplate.\n\n"
+                "Respond with a clear engineering memo covering:\n"
+                "1. Semantic role of every column (e.g., primary key/ID, free-text headline/description/prose, "
+                "finite category/enum, metric, date, currency). Explicitly note which high-cardinality text/ID columns "
+                "are NORMAL as distinct values and must NEVER be collapsed into 'Other'.\n"
+                "2. Real data quality problems visible in the actual sample rows and statistics "
+                "(e.g. exact/near duplicates, leading/trailing/repeated whitespace, broken encoding or HTML entities, "
+                "sentinel/corrupted placeholder values like 'Other'/'N/A'/'unknown', nulls, outliers, impossible values, "
+                "type/format bugs, cross-column contradictions, or missing/placeholder headers like `unnamed_col_*` or messy column names).\n"
+                "3. Concrete, non-destructive fixes to apply (including Polars SQL transformations and column renames via `SELECT ... AS ...` where helpful) and what to leave untouched."
+            )
+            try:
+                stage1_resp = chat_model.invoke(
+                    [
+                        SystemMessage(content=stage1_system),
+                        HumanMessage(content=dossier),
+                    ]
+                )
+                independent_memo = _extract_text(stage1_resp.content).strip()
+            except Exception as exc:
+                logger.warning(
+                    "agent_stage1_free_thinking_failed",
+                    extra={"dataset_id": str(dataset_id), "error_type": type(exc).__name__},
+                )
 
         acc = AgentRunAccumulator()
         context_summary = build_agent_context_summary(
@@ -315,6 +354,7 @@ class AgentService:
             dataset_id=dataset_id,
             version_id=version_id,
             focus_recommendation_id=None,
+            include_existing_recs=False,
         )
         tools = build_agent_tools(
             session=self.session,
@@ -325,13 +365,24 @@ class AgentService:
             focus_recommendation_id=None,
             acc=acc,
         )
+        memo_section = (
+            f"\n\nYour independent Stage-1 dataset engineering analysis:\n{independent_memo[:6000]}\n"
+            if independent_memo
+            else ""
+        )
         audit_prompt = (
-            "Audit the active dataset version using `sample_dataset_rows`, "
-            "`inspect_value_distribution`, and `column_quantiles` where needed. "
-            "Check for real semantic or structural data quality issues (nulls, duplicates, invalid formats, "
-            "sentinel strings, extreme outliers, whitespace/casing inconsistencies). Do NOT recommend collapsing "
-            "unique identifiers or lookup keys (such as currency codes/names, IDs, emails) into 'Other'. "
-            "Call `propose_recommendation` for each genuinely useful fix (up to 6)."
+            "Now ground and persist ONLY genuinely valuable findings and fixes for the active dataset version."
+            f"{memo_section}\n"
+            "Instructions:\n"
+            "- Ignore any automated findings that misclassify free-text prose columns (like `title`, `description`, `notes`, `name`) "
+            "or open-domain entity/city/company/contact/ID columns as needing categorical bucketing into 'Other'. "
+            "NEVER propose `group_rare_categorical` on prose, cities, companies, names, phones, emails, or IDs.\n"
+            "- Be crisp and decisive: run up to 3-4 focused `run_sql_query` checks if needed to verify exact counts, "
+            "record real newly discovered issues via `propose_custom_finding` (using `sql_query` or `filters`), "
+            "and propose concrete, verified recommendations via `propose_recommendation` "
+            "(prefer `sql_transform` with Polars `SELECT ... FROM dataset ...` or specific typed ops over `review`; up to 10 recommendations total). "
+            "Whenever proposing `sql_transform`, also provide `validation_checks` (1-3 read-only SELECT assertions on the transformed `dataset`), "
+            "`expected_columns`, and `expected_row_change` so the premised validation is pre-computed and ready before the user clicks Validate."
         )
         run_agent_chat_turn(
             chat_model=chat_model,
@@ -365,6 +416,7 @@ class AgentService:
                 "provider": provider_name,
                 "model": model_name,
                 "count": len(recs),
+                "had_stage1_memo": bool(independent_memo),
             },
         )
         return recs

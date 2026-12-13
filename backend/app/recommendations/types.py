@@ -66,6 +66,7 @@ class OperationKind(StrEnum):
     NORMALIZE_TEXT = "normalize_text"
     FILTER_ROWS = "filter_rows"
     FILL_CONDITIONAL = "fill_conditional"
+    SQL_TRANSFORM = "sql_transform"
     REVIEW = "review"
 
 

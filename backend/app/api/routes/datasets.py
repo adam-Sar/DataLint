@@ -1,7 +1,7 @@
 """HTTP routes for dataset ingestion and inspection."""
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
@@ -206,12 +206,16 @@ def preview_dataset_version_rows(
     service: Annotated[DatasetService, Depends(get_dataset_service)],
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100),
+    sort_by: str | None = Query(default=None),
+    sort_dir: Literal["asc", "desc"] = Query(default="asc"),
 ) -> DatasetRowsPreviewResponse:
     version, columns, rows = service.preview_rows(
         dataset_id,
         version_id,
         page=page,
         page_size=page_size,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
     )
     return DatasetRowsPreviewResponse(
         dataset_id=dataset_id,

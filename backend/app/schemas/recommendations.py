@@ -33,6 +33,7 @@ OperationKindLiteral = Literal[
     "normalize_text",
     "filter_rows",
     "fill_conditional",
+    "sql_transform",
     "review",
 ]
 

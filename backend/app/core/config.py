@@ -56,7 +56,7 @@ class Settings(BaseSettings):
         ge=16 * 1024 * 1024,
         le=4 * 1024 * 1024 * 1024,
     )
-    profile_null_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    profile_null_threshold: float = Field(default=0.02, ge=0.0, le=1.0)
 
     # scoring settings. The formula version is intentionally
     # exposed so operators can verify which deterministic formula was
@@ -125,7 +125,7 @@ class Settings(BaseSettings):
     llm_api_key: SecretStr | None = Field(default=None, repr=False)
     gemini_api_key: SecretStr | None = Field(default=None, repr=False)
     llm_model: str | None = "gemini-3.5-flash-lite"
-    agent_max_tool_steps: int = Field(default=8, ge=1, le=20)
+    agent_max_tool_steps: int = Field(default=24, ge=1, le=50)
     agent_max_messages_per_thread: int = Field(default=6, ge=1, le=100)
     agent_thread_rate_limit_capacity: int = Field(default=3, ge=1, le=100)
     agent_thread_rate_limit_window_seconds: float = Field(default=900.0, ge=1.0, le=86_400.0)

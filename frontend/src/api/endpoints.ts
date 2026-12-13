@@ -29,9 +29,11 @@ import type {
   QualityScoreResponse,
   RecommendationListResponse,
   RecommendationResponse,
+  RecommendationRunMode,
   RegisterRequest,
   ValidationListResponse,
   ValidationResponse,
+  VersionDiffResponse,
 } from "./types";
 
 function withPage(
@@ -67,9 +69,19 @@ export const datasetsApi = {
     requestJson<DatasetVersionListResponse>(
       withPage(`/datasets/${datasetId}/versions`, page, pageSize),
     ),
-  previewRows: (datasetId: string, versionId: string, page = 1, pageSize = 50) =>
+  previewRows: (
+    datasetId: string,
+    versionId: string,
+    page = 1,
+    pageSize = 50,
+    sortBy?: string,
+    sortDir?: "asc" | "desc",
+  ) =>
     requestJson<DatasetRowsPreviewResponse>(
-      withPage(`/datasets/${datasetId}/versions/${versionId}/rows`, page, pageSize),
+      withPage(`/datasets/${datasetId}/versions/${versionId}/rows`, page, pageSize, {
+        sort_by: sortBy,
+        sort_dir: sortBy ? sortDir ?? "asc" : undefined,
+      }),
     ),
   downloadUrl: (datasetId: string, versionId: string) =>
     `${API_BASE_URL}/datasets/${datasetId}/versions/${versionId}/download`,
@@ -148,6 +160,31 @@ export const historyApi = {
     ),
   getLineage: (datasetId: string) =>
     requestJson<LineageResponse>(`/datasets/${datasetId}/lineage`),
+  diff: (
+    datasetId: string,
+    opts: {
+      baseVersionId: string;
+      targetVersionId: string;
+      keyColumns?: string[];
+      statusFilter?: "all" | "changed" | "added" | "removed" | "modified" | "unchanged";
+      page?: number;
+      pageSize?: number;
+    },
+  ) => {
+    const params = new URLSearchParams({
+      base_version_id: opts.baseVersionId,
+      target_version_id: opts.targetVersionId,
+      status_filter: opts.statusFilter ?? "changed",
+      page: String(opts.page ?? 1),
+      page_size: String(opts.pageSize ?? 50),
+    });
+    for (const col of opts.keyColumns ?? []) {
+      params.append("key_columns", col);
+    }
+    return requestJson<VersionDiffResponse>(
+      `/datasets/${datasetId}/versions/diff?${params.toString()}`,
+    );
+  },
 };
 
 export const aiApi = {
@@ -176,11 +213,16 @@ export const aiApi = {
 };
 
 export const recommendationsApi = {
-  run: (datasetId: string) =>
-    requestJson<RecommendationResponse[]>(
-      `/datasets/${datasetId}/recommendations`,
-      { method: "POST" },
-    ),
+  run: (
+    datasetId: string,
+    opts?: { mode?: RecommendationRunMode; signal?: AbortSignal },
+  ) => {
+    const mode = opts?.mode ?? "auto";
+    return requestJson<RecommendationResponse[]>(
+      `/datasets/${datasetId}/recommendations?mode=${encodeURIComponent(mode)}`,
+      { method: "POST", signal: opts?.signal },
+    );
+  },
   get: (datasetId: string, recommendationId: string) =>
     requestJson<RecommendationResponse>(
       `/datasets/${datasetId}/recommendations/${recommendationId}`,

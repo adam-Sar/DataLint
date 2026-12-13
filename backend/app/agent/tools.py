@@ -31,18 +31,23 @@ from app.db.repositories.validations import ValidationRepository
 from app.detection.service import DetectionService
 from app.history.service import HistoryService
 from app.ingestion.readers import CsvMetadataReader, MetadataReaderRegistry, ParquetMetadataReader
+from app.ingestion.readers.csv import scan_csv_resilient
 from app.ingestion.types import DatasetFormat
 from app.ingestion.validators import DatasetFileValidator
 from app.profiling.metrics import DatasetProfiler
 from app.profiling.service import ProfilingService
+from app.recommendations.exceptions import InvalidRecommendationStateError
 from app.recommendations.operations import (
     ColumnFilter,
     CrossColumnCheck,
+    SqlValidationCheck,
     compile_cross_column_check,
     compile_polars_filter,
+    execute_sql_transform,
     json_safe_value,
     validate_filter_columns,
     validate_operation_params,
+    validate_safe_sql,
 )
 from app.recommendations.service import RecommendationService
 from app.recommendations.types import (
@@ -128,19 +133,28 @@ class _CompareVersionsArgs(BaseModel):
     dataset_id: str | None = None
 
 
+class _RunSqlQueryArgs(BaseModel):
+    sql: str = Field(
+        min_length=6,
+        max_length=4000,
+        description="Read-only Polars SQL SELECT or WITH query reading from table `dataset`.",
+    )
+    limit: int = Field(default=25, ge=1, le=100)
+    dataset_id: str | None = None
+    version_id: str | None = None
+
+
 class _ProposeRecommendationArgs(BaseModel):
     title: str = Field(min_length=3, max_length=255)
     rationale: str = Field(min_length=5, max_length=2000)
     severity: Literal["info", "low", "medium", "high", "critical"] = "medium"
-    kind: Literal[
-        "data_quality_fix",
-        "duplicate_removal",
-        "outlier_treatment",
-        "schema_normalization",
-        "cardinality_reduction",
-        "missingness_treatment",
-        "pipeline_review",
-    ] = "data_quality_fix"
+    kind: str = Field(
+        default="data_quality_fix",
+        description=(
+            "Category such as missingness_treatment, duplicate_removal, outlier_treatment, "
+            "schema_normalization, cardinality_reduction, data_quality_fix, or pipeline_review."
+        ),
+    )
     operation_kind: Literal[
         "impute_missing",
         "drop_column",
@@ -152,10 +166,32 @@ class _ProposeRecommendationArgs(BaseModel):
         "normalize_text",
         "filter_rows",
         "fill_conditional",
+        "sql_transform",
         "review",
     ]
     operation_params: dict[str, Any] = Field(default_factory=dict)
     affected_columns: list[str] = Field(default_factory=list)
+    validation_checks: list[SqlValidationCheck] | None = Field(
+        default=None,
+        description=(
+            "For sql_transform: 1-3 read-only SELECT/WITH checks against the post-transform `dataset` table "
+            "verifying the transform worked (e.g. `{name, sql, expect: 'zero_violations'|'zero_rows'|'non_empty'}`)."
+        ),
+    )
+    expected_columns: list[str] | None = Field(
+        default=None,
+        description="For sql_transform: optional list of columns expected in the transformed output.",
+    )
+    expected_row_change: Literal["preserve", "reduce", "expand", "any"] | None = Field(
+        default=None,
+        description="For sql_transform: whether row count should 'preserve', 'reduce', 'expand', or 'any'.",
+    )
+    confidence: float | None = Field(
+        default=None,
+        ge=0.1,
+        le=0.99,
+        description="Optional calibrated confidence between 0.1 and 0.99 based on evidence.",
+    )
 
 
 class _RecommendationIdArgs(BaseModel):
@@ -164,9 +200,15 @@ class _RecommendationIdArgs(BaseModel):
 
 class _ProposeCustomFindingArgs(BaseModel):
     column: str = Field(min_length=1)
-    filters: list[ColumnFilter] = Field(min_length=1)
-    severity: Literal["info", "low", "medium", "high", "critical"] = "medium"
     description: str = Field(min_length=5, max_length=1000)
+    severity: Literal["info", "low", "medium", "high", "critical"] = "medium"
+    kind: Literal["missingness", "duplicates", "invalid_values", "outlier", "cardinality"] = "invalid_values"
+    metric: str = Field(default="agent_custom_check", min_length=1, max_length=64)
+    filters: list[ColumnFilter] | None = None
+    sql_query: str | None = Field(
+        default=None,
+        description="Optional SELECT/WITH query against `dataset` returning only the offending rows.",
+    )
 
 
 # ----------------------------------------------------------------------
@@ -188,19 +230,118 @@ def _load_frame(
     path: Path = storage.path_for(version.storage_key)
     fmt = DatasetFormat(version.format)
     if fmt is DatasetFormat.CSV:
-        lazy = pl.scan_csv(
+        lazy = scan_csv_resilient(
             path,
-            has_header=True,
             infer_schema_length=settings.csv_infer_schema_length,
-            try_parse_dates=True,
-            encoding="utf8",
-            ignore_errors=False,
         )
     else:
         lazy = pl.scan_parquet(path)
     if sample_limit is not None:
         lazy = lazy.head(sample_limit)
     return lazy.collect()
+
+
+def build_raw_dataset_dossier(
+    session: Session,
+    *,
+    settings: Settings,
+    owner_id: UUID,
+    dataset_id: UUID,
+    version_id: UUID | None,
+    sample_rows_count: int = 25,
+) -> str:
+    """Build a direct ChatGPT-style plain-text dataset brief (profile + sample rows) for free-form LLM reasoning."""
+    dataset = session.scalar(
+        select(Dataset).where(Dataset.id == dataset_id, Dataset.owner_id == owner_id)
+    )
+    if dataset is None:
+        return "Dataset not found."
+    version = session.get(DatasetVersion, version_id) if version_id else None
+    if version is None:
+        version = session.scalar(
+            select(DatasetVersion)
+            .where(DatasetVersion.dataset_id == dataset_id)
+            .order_by(DatasetVersion.version_number.desc())
+            .limit(1)
+        )
+    if version is None:
+        return "No stored dataset version found."
+
+    storage = LocalFileStorage(settings.storage_path)
+    frame = _load_frame(
+        storage=storage,
+        settings=settings,
+        version=version,
+        sample_limit=settings.profile_default_sample_rows,
+    )
+    total_rows = frame.height
+    exact_dupes = max(total_rows - frame.unique(maintain_order=False).height, 0) if total_rows else 0
+
+    lines: list[str] = [
+        f"Dataset: {dataset.name} (version v{version.version_number})",
+        f"Shape: {version.row_count} total row(s), {version.column_count} column(s) (inspecting {total_rows} row(s))",
+        f"Exact duplicate rows in inspected frame: {exact_dupes} ({(exact_dupes / max(total_rows, 1)):.1%})",
+        "",
+        "Columns & Real Statistics:",
+    ]
+
+    for col in frame.columns:
+        s = frame[col]
+        nulls = int(s.null_count())
+        non_null = max(total_rows - nulls, 0)
+        clean = s.drop_nulls()
+        distinct = int(clean.n_unique()) if non_null else 0
+        distinct_rate = distinct / max(non_null, 1)
+        col_line = (
+            f"- `{col}` (dtype={s.dtype}, nulls={nulls}/{total_rows} [{nulls / max(total_rows, 1):.1%}], "
+            f"distinct={distinct}/{non_null} [{distinct_rate:.1%}])"
+        )
+        lines.append(col_line)
+
+        if s.dtype.is_numeric() and clean.len() > 0:
+            try:
+                neg_count = int((clean < 0).sum())
+                zero_count = int((clean == 0).sum())
+                lines.append(
+                    f"    numeric: min={clean.min()}, p25={clean.quantile(0.25)}, median={clean.median()}, "
+                    f"p99={clean.quantile(0.99)}, max={clean.max()}, negatives={neg_count}, zeros={zero_count}"
+                )
+            except Exception:
+                pass
+        elif (s.dtype == pl.String or "str" in str(s.dtype).lower()) and clean.len() > 0:
+            try:
+                str_clean = clean.cast(pl.String, strict=False)
+                lens = str_clean.str.len_chars()
+                trimmed_diff = int((str_clean != str_clean.str.strip_chars()).sum())
+                empty_cnt = int((str_clean.str.strip_chars() == "").sum())
+                vc = (
+                    str_clean.value_counts(sort=True)
+                    .head(5)
+                    .to_dicts()
+                )
+                top_preview = ", ".join(
+                    f"{repr(str(item[col])[:60])}: {item['count']}" for item in vc
+                )
+                lines.append(
+                    f"    text: len min={lens.min()}/avg={lens.mean():.1f}/max={lens.max()}, "
+                    f"whitespace_padded={trimmed_diff}, empty_strings={empty_cnt}"
+                )
+                lines.append(f"    top_values: [{top_preview}]")
+            except Exception:
+                pass
+
+    lines.append("")
+    lines.append(f"First {min(sample_rows_count, total_rows)} Real Rows:")
+    for idx, row in enumerate(frame.head(sample_rows_count).to_dicts(), start=1):
+        compact_row: dict[str, Any] = {}
+        for k, v in row.items():
+            safe_v = json_safe_value(v)
+            if isinstance(safe_v, str) and len(safe_v) > 140:
+                safe_v = safe_v[:137] + "..."
+            compact_row[k] = safe_v
+        lines.append(f"Row {idx}: {json.dumps(compact_row, ensure_ascii=False, default=str)}")
+
+    return "\n".join(lines)[:18000]
 
 
 def build_agent_context_summary(
@@ -210,6 +351,7 @@ def build_agent_context_summary(
     dataset_id: UUID | None,
     version_id: UUID | None,
     focus_recommendation_id: UUID | None,
+    include_existing_recs: bool = True,
 ) -> dict[str, Any]:
     """Assemble compact deterministic context for the active dataset/version/recommendation."""
 
@@ -290,14 +432,16 @@ def build_agent_context_summary(
             .limit(1)
         )
 
-    recs = list(
-        session.scalars(
-            select(Recommendation)
-            .where(Recommendation.dataset_id == dataset_id)
-            .order_by(Recommendation.priority.desc(), Recommendation.created_at.desc())
-            .limit(20)
-        ).all()
-    )
+    recs: list[Recommendation] = []
+    if include_existing_recs:
+        recs = list(
+            session.scalars(
+                select(Recommendation)
+                .where(Recommendation.dataset_id == dataset_id)
+                .order_by(Recommendation.priority.desc(), Recommendation.created_at.desc())
+                .limit(20)
+            ).all()
+        )
 
     focus_rec_payload: dict[str, Any] | None = None
     if focus_recommendation_id is not None:
@@ -360,10 +504,13 @@ def build_agent_context_summary(
             "columns": [
                 {
                     "name": cp.name,
+                    "physical_type": (cp.metrics or {}).get("physical_type"),
                     "null_rate": (cp.metrics or {}).get("null_rate"),
                     "distinct_count": (cp.metrics or {}).get("distinct_count"),
                     "distinct_rate": (cp.metrics or {}).get("distinct_rate"),
-                    "top_values": ((cp.metrics or {}).get("top_values") or [])[:3],
+                    "string_length": (cp.metrics or {}).get("string_length"),
+                    "numeric": (cp.metrics or {}).get("numeric"),
+                    "top_values": ((cp.metrics or {}).get("top_values") or [])[:5],
                 }
                 for cp in col_profiles
             ],
@@ -481,6 +628,20 @@ def build_agent_tools(
         settings=settings,
     )
 
+    _frame_cache: dict[UUID, pl.DataFrame] = {}
+
+    def _cached_frame(version: DatasetVersion) -> pl.DataFrame:
+        cached = _frame_cache.get(version.id)
+        if cached is None:
+            cached = _load_frame(
+                storage=storage,
+                settings=settings,
+                version=version,
+                sample_limit=settings.profile_default_sample_rows,
+            )
+            _frame_cache[version.id] = cached
+        return cached
+
     def _require_owned_dataset(ds_id: UUID) -> None:
         owned = session.scalar(
             select(Dataset.id).where(Dataset.id == ds_id, Dataset.owner_id == owner_id)
@@ -580,12 +741,7 @@ def build_agent_tools(
     ) -> str:
         """Count distinct value frequencies for a column, sorted either most common first or rarest first."""
         _, version = _resolve_target(dataset_id, version_id)
-        frame = _load_frame(
-            storage=storage,
-            settings=settings,
-            version=version,
-            sample_limit=settings.profile_default_sample_rows,
-        )
+        frame = _cached_frame(version)
         if column not in frame.columns:
             return _dump({"error": f"Column '{column}' does not exist."})
         counts = (
@@ -621,12 +777,7 @@ def build_agent_tools(
     ) -> str:
         """Compute min, quantiles (p01..p99), and max for a numeric column to pick safe outlier caps."""
         _, version = _resolve_target(dataset_id, version_id)
-        frame = _load_frame(
-            storage=storage,
-            settings=settings,
-            version=version,
-            sample_limit=settings.profile_default_sample_rows,
-        )
+        frame = _cached_frame(version)
         if column not in frame.columns:
             return _dump({"error": f"Column '{column}' does not exist."})
         s = frame[column]
@@ -657,12 +808,7 @@ def build_agent_tools(
     ) -> str:
         """Run a declarative filter query in Polars and return exact match count plus sample rows."""
         _, version = _resolve_target(dataset_id, version_id)
-        frame = _load_frame(
-            storage=storage,
-            settings=settings,
-            version=version,
-            sample_limit=settings.profile_default_sample_rows,
-        )
+        frame = _cached_frame(version)
         missing = validate_filter_columns(filters, frame.columns)
         if missing is not None:
             return _dump({"error": f"Column '{missing}' does not exist."})
@@ -686,12 +832,7 @@ def build_agent_tools(
     ) -> str:
         """Check a two-column invariant (e.g. start_date > end_date or discount > price)."""
         _, version = _resolve_target(dataset_id, version_id)
-        frame = _load_frame(
-            storage=storage,
-            settings=settings,
-            version=version,
-            sample_limit=settings.profile_default_sample_rows,
-        )
+        frame = _cached_frame(version)
         for col in (left_column, right_column):
             if col not in frame.columns:
                 return _dump({"error": f"Column '{col}' does not exist."})
@@ -765,6 +906,45 @@ def build_agent_tools(
             }
         )
 
+    def run_sql_query(
+        sql: str,
+        limit: int = 25,
+        dataset_id: str | None = None,
+        version_id: str | None = None,
+    ) -> str:
+        """Run a read-only Polars SQL SELECT/WITH query against the active dataset (`FROM dataset`)."""
+        _, version = _resolve_target(dataset_id, version_id)
+        try:
+            clean_sql = validate_safe_sql(sql)
+        except (ValueError, InvalidRecommendationStateError) as exc:
+            return _dump({"error": str(exc)})
+        frame = _load_frame(
+            storage=storage,
+            settings=settings,
+            version=version,
+            sample_limit=settings.profile_default_sample_rows,
+        )
+        try:
+            result = execute_sql_transform(frame, clean_sql)
+        except (ValueError, InvalidRecommendationStateError, pl.exceptions.PolarsError) as exc:
+            return _dump({"error": f"SQL query failed: {exc}"})
+        rows = [
+            {k: json_safe_value(v) for k, v in row.items()}
+            for row in result.head(limit).to_dicts()
+        ]
+        acc.record(
+            "run_sql_query",
+            f"SQL query returned {result.height} row(s)",
+        )
+        return _dump(
+            {
+                "columns": list(result.columns),
+                "row_count": result.height,
+                "source_total_rows": frame.height,
+                "rows": rows,
+            }
+        )
+
     def propose_recommendation(
         title: str,
         rationale: str,
@@ -773,15 +953,34 @@ def build_agent_tools(
         severity: Literal["info", "low", "medium", "high", "critical"] = "medium",
         kind: str = "data_quality_fix",
         affected_columns: list[str] | None = None,
+        validation_checks: list[SqlValidationCheck] | None = None,
+        expected_columns: list[str] | None = None,
+        expected_row_change: Literal["preserve", "reduce", "expand", "any"] | None = None,
+        confidence: float | None = None,
     ) -> str:
-        """Create a validated draft recommendation and immediately run dry-run validation preview."""
+        """Create a validated draft recommendation (typed op or sql_transform) and run dry-run preview."""
         ds_id, version = _resolve_target()
         profile = profile_repo.get_latest_for_version(version.id)
         if profile is None:
             profile = profiling_svc.profile_dataset(ds_id, version)
 
-        op_enum = OperationKind(operation_kind)
-        normalized_params = validate_operation_params(op_enum, dict(operation_params or {}))
+        try:
+            op_enum = OperationKind(operation_kind)
+            raw_params = dict(operation_params or {})
+            if op_enum is OperationKind.SQL_TRANSFORM:
+                if validation_checks and "validation_checks" not in raw_params:
+                    raw_params["validation_checks"] = [
+                        c.model_dump() if isinstance(c, SqlValidationCheck) else c
+                        for c in validation_checks
+                    ]
+                if expected_columns and "expected_columns" not in raw_params:
+                    raw_params["expected_columns"] = list(expected_columns)
+                if expected_row_change and "expected_row_change" not in raw_params:
+                    raw_params["expected_row_change"] = expected_row_change
+            normalized_params = validate_operation_params(op_enum, raw_params)
+        except (ValueError, InvalidRecommendationStateError) as exc:
+            return _dump({"error": f"Invalid recommendation operation: {exc}"})
+
         cols = list(affected_columns or [])
         if (
             not cols
@@ -791,8 +990,17 @@ def build_agent_tools(
             cols = [normalized_params["column"]]
 
         sev_enum = RecommendationSeverity(severity)
-        kind_enum = RecommendationKind(kind)
+        try:
+            kind_enum = RecommendationKind(kind)
+        except ValueError:
+            kind_enum = RecommendationKind.DATA_QUALITY_FIX
+
         priority_map = {"critical": 95, "high": 75, "medium": 50, "low": 25, "info": 10}
+        initial_conf = (
+            round(float(confidence), 3)
+            if confidence is not None
+            else (0.64 if op_enum is OperationKind.REVIEW else 0.86)
+        )
         rec = Recommendation(
             dataset_id=ds_id,
             profile_id=profile.id,
@@ -802,7 +1010,7 @@ def build_agent_tools(
             rationale=rationale[:2000],
             affected_columns=cols,
             supporting_finding_ids=[],
-            confidence=0.85,
+            confidence=initial_conf,
             priority=priority_map.get(severity, 50),
             operation_kind=op_enum.value,
             operation_params=normalized_params,
@@ -816,12 +1024,24 @@ def build_agent_tools(
 
         val_row = val_svc.validate_recommendation(rec.id)
         val_dict = validation_to_dict(val_row)
+        if confidence is None:
+            if val_dict.get("status") == "invalid":
+                rec.confidence = 0.45
+            elif op_enum is OperationKind.REVIEW:
+                rec.confidence = 0.68
+            else:
+                affected = (val_dict.get("impact") or {}).get("affected_rows") or 0
+                rec.confidence = 0.92 if affected > 0 else 0.78
+            session.commit()
+            session.refresh(rec)
+
         acc.proposed_recommendation_ids.append(str(rec.id))
         acc.record("propose_recommendation", f"Proposed '{rec.title}' ({val_dict['status']})")
         return _dump(
             {
                 "recommendation_id": str(rec.id),
                 "title": rec.title,
+                "confidence": rec.confidence,
                 "operation_kind": rec.operation_kind,
                 "operation_params": rec.operation_params,
                 "validation": val_dict,
@@ -856,40 +1076,64 @@ def build_agent_tools(
 
     def propose_custom_finding(
         column: str,
-        filters: list[ColumnFilter],
+        description: str,
         severity: Literal["info", "low", "medium", "high", "critical"] = "medium",
-        description: str = "",
+        kind: Literal["missingness", "duplicates", "invalid_values", "outlier", "cardinality"] = "invalid_values",
+        metric: str = "agent_custom_check",
+        filters: list[ColumnFilter] | None = None,
+        sql_query: str | None = None,
     ) -> str:
-        """Persist a verified declarative rule check as a Finding against the active profile."""
+        """Persist any verified SQL or filter-based issue freely as a Finding against the active profile."""
+        if not filters and not sql_query:
+            return _dump({"error": "Provide either `filters` or a read-only `sql_query` selecting offending rows."})
+
         ds_id, version = _resolve_target()
         profile = profile_repo.get_latest_for_version(version.id)
         if profile is None:
             profile = profiling_svc.profile_dataset(ds_id, version)
-        frame = _load_frame(
-            storage=storage,
-            settings=settings,
-            version=version,
-            sample_limit=settings.profile_default_sample_rows,
-        )
-        missing = validate_filter_columns(filters, frame.columns)
-        if missing is not None:
-            return _dump({"error": f"Column '{missing}' does not exist."})
-        matched_count = frame.filter(compile_polars_filter(filters)).height
+        frame = _cached_frame(version)
+
+        details_payload: dict[str, Any] = {"source": "agent_discovery"}
+        if sql_query:
+            try:
+                clean_sql = validate_safe_sql(sql_query)
+                matched = execute_sql_transform(frame, clean_sql)
+            except (ValueError, InvalidRecommendationStateError, pl.exceptions.PolarsError) as exc:
+                return _dump({"error": f"Custom finding SQL failed: {exc}"})
+            matched_count = matched.height
+            details_payload["sql_query"] = clean_sql
+        else:
+            assert filters is not None
+            missing = validate_filter_columns(filters, frame.columns)
+            if missing is not None:
+                return _dump({"error": f"Column '{missing}' does not exist."})
+            matched = frame.filter(compile_polars_filter(filters))
+            matched_count = matched.height
+            details_payload["filters"] = [f.model_dump() for f in filters]
+
         rate = matched_count / max(frame.height, 1)
-        details_payload = {
-            "matched_rows": matched_count,
-            "total_rows": frame.height,
-            "filters": [f.model_dump() for f in filters],
-        }
+        metric_name = (metric or "agent_custom_check").strip()[:64]
+        details_payload.update(
+            {
+                "matched_rows": matched_count,
+                "total_rows": frame.height,
+                "affected_rate": round(rate, 4),
+                "sample_rows": [
+                    {k: json_safe_value(v) for k, v in row.items()}
+                    for row in matched.head(5).to_dicts()
+                ],
+            }
+        )
         existing_finding = session.scalar(
             select(Finding).where(
                 Finding.profile_id == profile.id,
                 Finding.column_name == column,
-                Finding.metric == "agent_rule_match_rate",
+                Finding.metric == metric_name,
                 Finding.description == description,
             )
         )
         if existing_finding is not None:
+            existing_finding.kind = kind  # type: ignore[assignment]
             existing_finding.severity = severity  # type: ignore[assignment]
             existing_finding.value = rate
             existing_finding.details = details_payload
@@ -899,10 +1143,10 @@ def build_agent_tools(
                 dataset_id=ds_id,
                 dataset_version_id=version.id,
                 profile_id=profile.id,
-                kind="invalid_values",
+                kind=kind,
                 severity=severity,
                 column_name=column,
-                metric="agent_rule_match_rate",
+                metric=metric_name,
                 value=rate,
                 threshold=0.0,
                 description=description,
@@ -918,6 +1162,7 @@ def build_agent_tools(
         return _dump(
             {
                 "finding_id": str(finding_row.id),
+                "kind": finding_row.kind,
                 "matched_rows": matched_count,
                 "rate": rate,
             }
@@ -993,6 +1238,15 @@ def build_agent_tools(
             args_schema=_CrossColumnArgs,
         ),
         StructuredTool.from_function(
+            func=run_sql_query,
+            name="run_sql_query",
+            description=(
+                "Run any read-only Polars SQL SELECT/WITH query against `FROM dataset` to freely discover "
+                "correlations, anomalies, null clusters, invalid patterns, or duplicate subsets."
+            ),
+            args_schema=_RunSqlQueryArgs,
+        ),
+        StructuredTool.from_function(
             func=run_analysis_stage,
             name="run_analysis_stage",
             description="Run deterministic profiling, detection, and scoring on the latest dataset version.",
@@ -1008,8 +1262,8 @@ def build_agent_tools(
             func=propose_recommendation,
             name="propose_recommendation",
             description=(
-                "Propose a new typed recommendation from the 10-operation catalog and immediately run "
-                "dry-run validation preview to inspect exact affected rows and sample diffs."
+                "Propose an actionable fix from the typed operations catalog OR custom `sql_transform` "
+                "(returning the transformed table via SELECT ... FROM dataset) and run dry-run preview."
             ),
             args_schema=_ProposeRecommendationArgs,
         ),
@@ -1028,7 +1282,10 @@ def build_agent_tools(
         StructuredTool.from_function(
             func=propose_custom_finding,
             name="propose_custom_finding",
-            description="Record a verified declarative ColumnFilter check as a persisted Finding.",
+            description=(
+                "Freely record any newly discovered issue as a Finding using either declarative `filters` "
+                "or a `sql_query` selecting the offending rows (no artificial threshold limits)."
+            ),
             args_schema=_ProposeCustomFindingArgs,
         ),
         StructuredTool.from_function(

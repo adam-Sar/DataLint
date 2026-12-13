@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Query, status
 from sqlalchemy import select
 
 from app.agent.service import AgentService
+from app.ai.exceptions import ProviderError
+from app.recommendations.exceptions import RecommendationsNotAvailableError
 from app.api.dependencies import (
     get_recommendation_apply_service,
     get_recommendation_service,
@@ -107,13 +109,28 @@ def create_dataset_recommendations(
     dataset_id: UUID,
     dataset: Annotated[Dataset, Depends(verify_dataset_access)],
     service: Annotated[RecommendationService, Depends(get_recommendation_service)],
+    mode: Literal["auto", "ai", "rules"] = Query(default="auto"),
 ) -> list[RecommendationResponse]:
-    """Run Gemini agentic auditing when configured, else deterministic fallback rules."""
+    """Run AI recommendation auditing or fast deterministic rule-based recommendations."""
 
-    if (
+    if mode == "rules":
+        rows = list(service.recommend(dataset_id))
+        return [_to_response(row) for row in rows]
+
+    gemini_ready = (
         service.settings.resolved_llm_provider == "gemini"
-        and service.settings.resolved_gemini_api_key
-    ):
+        and bool(service.settings.resolved_gemini_api_key)
+    )
+    if mode == "ai" and not gemini_ready:
+        raise ProviderError(
+            reason="gemini_not_configured",
+            message=(
+                "AI recommendation mode requires Gemini credentials. "
+                "Configure GEMINI_API_KEY or switch to Rule-based recommendations."
+            ),
+        )
+
+    if gemini_ready:
         latest_version = service.session.scalar(
             select(DatasetVersion)
             .where(DatasetVersion.dataset_id == dataset_id)
@@ -128,7 +145,10 @@ def create_dataset_recommendations(
             )
             is not None
         )
-        if latest_version is not None and has_profile:
+        if latest_version is None or not has_profile:
+            if mode == "ai":
+                raise RecommendationsNotAvailableError()
+        else:
             try:
                 agent_svc = AgentService(session=service.session, settings=service.settings)
                 agent_rows = agent_svc.generate_recommendations_with_agent(
@@ -138,13 +158,38 @@ def create_dataset_recommendations(
                 )
                 if agent_rows:
                     return [_to_response(row) for row in agent_rows]
+                if mode == "ai":
+                    raise ProviderError(
+                        reason="empty_agent_recommendations",
+                        message=(
+                            "AI audit completed without persisting recommendations. "
+                            "Retry or switch to Rule-based recommendations."
+                        ),
+                    )
+            except ProviderError:
+                if mode == "ai":
+                    raise
             except Exception as exc:
                 logger.warning(
                     "agent_recommendation_fallback_to_rules",
-                    extra={"dataset_id": str(dataset_id), "error_type": type(exc).__name__},
+                    extra={
+                        "dataset_id": str(dataset_id),
+                        "mode": mode,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:300],
+                    },
+                    exc_info=True,
                 )
+                if mode == "ai":
+                    raise ProviderError(
+                        reason=str(exc)[:300] or type(exc).__name__,
+                        message=(
+                            "AI recommendation run failed or timed out after waiting. "
+                            "Retry or switch to Rule-based recommendations for instant results."
+                        ),
+                    ) from exc
 
-    rows = service.recommend(dataset_id)
+    rows = list(service.recommend(dataset_id))
     return [_to_response(row) for row in rows]
 
 

@@ -20,13 +20,15 @@ from app.profiling.types import (
 def _severity_for_missingness(rate: float, threshold: float) -> FindingSeverity:
     """Bucket the missingness rate into a deterministic severity band."""
 
-    if rate >= 0.9:
+    if rate >= 0.80:
         return FindingSeverity.CRITICAL
-    if rate >= max(threshold, 0.5):
+    if rate >= 0.40:
         return FindingSeverity.HIGH
-    if rate >= threshold:
+    if rate >= 0.10:
         return FindingSeverity.MEDIUM
-    return FindingSeverity.LOW
+    if rate >= threshold:
+        return FindingSeverity.LOW
+    return FindingSeverity.INFO
 
 
 def missingness_detector(
@@ -71,14 +73,96 @@ def missingness_detector(
     return DetectorResult(kind=FindingKind.MISSINGNESS, findings=tuple(findings))
 
 
-def _cardinality_severity(distinct_rate: float, sample_size: int) -> FindingSeverity:
-    """Map a high-cardinality column to a severity band.
+_PROSE_OR_ID_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "title",
+        "headline",
+        "description",
+        "desc",
+        "summary",
+        "notes",
+        "note",
+        "comment",
+        "comments",
+        "body",
+        "text",
+        "content",
+        "message",
+        "bio",
+        "address",
+        "street",
+        "city",
+        "town",
+        "state",
+        "province",
+        "country",
+        "zip",
+        "postal_code",
+        "company",
+        "organization",
+        "first_name",
+        "last_name",
+        "full_name",
+        "name",
+        "phone",
+        "phone_1",
+        "phone_2",
+        "mobile",
+        "website",
+        "domain",
+        "url",
+        "link",
+        "slug",
+        "email",
+        "uuid",
+        "index",
+    }
+)
 
- Distinct rate is ``distinct / non_null_count``; for sampled profiles
- the threshold drops to 80% of non-null.
- """
 
-    if sample_size < 100:
+def _is_prose_or_text_column(column: ColumnProfileResult) -> bool:
+    mean_len = column.string_length.mean_length
+    max_len = column.string_length.max_length
+    if mean_len is not None and mean_len >= 18.0:
+        return True
+    if max_len is not None and max_len >= 60:
+        return True
+    if column.distinct_count >= 100:
+        return True
+    normalized = column.name.strip().lower().replace("-", "_").replace(" ", "_")
+    if normalized in _PROSE_OR_ID_TOKENS:
+        return True
+    return any(
+        normalized.endswith(f"_{tok}")
+        for tok in (
+            "id",
+            "title",
+            "description",
+            "notes",
+            "text",
+            "summary",
+            "body",
+            "comment",
+            "address",
+            "url",
+            "name",
+            "city",
+            "company",
+            "phone",
+            "website",
+        )
+    )
+
+
+def _cardinality_severity(
+    distinct_rate: float,
+    sample_size: int,
+    *,
+    is_free_text: bool = False,
+) -> FindingSeverity:
+    """Map a high-cardinality column to a severity band."""
+
+    if is_free_text or sample_size < 100:
         return FindingSeverity.INFO
     if distinct_rate >= 0.95:
         return FindingSeverity.HIGH
@@ -90,33 +174,45 @@ def _cardinality_severity(distinct_rate: float, sample_size: int) -> FindingSeve
 def cardinality_detector(
     columns: Iterable[ColumnProfileResult],
 ) -> DetectorResult:
-    """Flag columns that look unique (likely primary keys or free text)."""
+    """Flag high-cardinality string columns (rare categories) and likely unique keys."""
 
     findings: list[Finding] = []
     for column in columns:
         if column.sample_size == 0 or column.non_null_count == 0:
             continue
         rate = column.distinct_count / column.non_null_count
-        # Only flag columns that are essentially unique AND have a meaningful
-        # sample size; high cardinality on short columns is expected.
-        if rate < 0.8:
+        is_string_like = "str" in column.physical_type.lower() or "utf8" in column.physical_type.lower()
+        is_free_text = is_string_like and _is_prose_or_text_column(column)
+        noisy_categorical = (
+            is_string_like and not is_free_text and column.distinct_count >= 25 and rate >= 0.35
+        )
+        if rate < 0.8 and not noisy_categorical:
             continue
+        threshold = 0.8 if rate >= 0.8 else 0.35
+        note = (
+            "free-form text or unique identifier; leave distinct values intact rather than grouping into 'Other'."
+            if is_free_text
+            else "it may be a primary key, free-form text, or contain rare categories."
+        )
         findings.append(
             Finding(
                 kind=FindingKind.CARDINALITY,
-                severity=_cardinality_severity(rate, column.sample_size),
+                severity=_cardinality_severity(rate, column.sample_size, is_free_text=is_free_text),
                 column_name=column.name,
                 metric="distinct_rate",
                 value=rate,
-                threshold=0.8,
+                threshold=threshold,
                 description=(
                     f"Column '{column.name}' has {column.distinct_count} distinct "
                     f"values across {column.non_null_count} non-null rows "
-                    f"({rate:.1%}); it may be a primary key or free-form text."
+                    f"({rate:.1%}); {note}"
                 ),
                 details={
                     "distinct_count": column.distinct_count,
                     "non_null_count": column.non_null_count,
+                    "physical_type": column.physical_type,
+                    "mean_length": column.string_length.mean_length,
+                    "is_free_text": is_free_text,
                 },
             )
         )

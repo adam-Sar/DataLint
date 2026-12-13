@@ -256,11 +256,11 @@ def test_build_recommendation_imputes_when_medium() -> None:
     assert rec.severity is RecommendationSeverity.MEDIUM
 
 
-def test_build_recommendation_low_severity_review() -> None:
-    finding = _finding(value=0.51, severity=FindingSeverity.LOW)
+def test_build_recommendation_low_severity_imputes_instead_of_review() -> None:
+    finding = _finding(value=0.08, severity=FindingSeverity.LOW)
     rec = build_recommendation(finding)
     assert rec.operation is not None
-    assert rec.operation.kind is OperationKind.REVIEW
+    assert rec.operation.kind is OperationKind.IMPUTE_MISSING
 
 
 def test_build_recommendation_duplicate_removal() -> None:
@@ -292,7 +292,7 @@ def test_build_recommendation_outlier_high_caps() -> None:
     assert rec.operation.params["threshold"] == pytest.approx(3.0)
 
 
-def test_build_recommendation_outlier_low_reviews() -> None:
+def test_build_recommendation_outlier_medium_caps() -> None:
     finding = _finding(
         kind=FindingKind.OUTLIER,
         severity=FindingSeverity.MEDIUM,
@@ -300,7 +300,7 @@ def test_build_recommendation_outlier_low_reviews() -> None:
     )
     rec = build_recommendation(finding)
     assert rec.operation is not None
-    assert rec.operation.kind is OperationKind.REVIEW
+    assert rec.operation.kind is OperationKind.CAP_OUTLIERS
 
 
 def test_build_recommendation_cardinality_groups_rare() -> None:
@@ -350,10 +350,14 @@ def test_compute_recommendation_run_caps_trimmed_by_priority() -> None:
 
 
 def test_recommendation_severities_match_task_four() -> None:
+    assert frozenset({RecommendationSeverity.CRITICAL}) == MISSING_DROP_SEVERITIES
     assert frozenset(
-        {RecommendationSeverity.CRITICAL, RecommendationSeverity.HIGH}
-    ) == MISSING_DROP_SEVERITIES
-    assert OUTLIER_CAP_SEVERITIES == MISSING_DROP_SEVERITIES
+        {
+            RecommendationSeverity.CRITICAL,
+            RecommendationSeverity.HIGH,
+            RecommendationSeverity.MEDIUM,
+        }
+    ) == OUTLIER_CAP_SEVERITIES
     assert MISSING_DROP_VALUE_THRESHOLD == 0.80
 
 
@@ -379,7 +383,7 @@ def test_recommendation_service_persists_rows(
         settings=settings,
     )
     rows = service.recommend(dataset_id)
-    assert len(rows) == 1
+    assert len(rows) == 2
     row = rows[0]
     assert row.dataset_id == dataset_id
     assert row.profile_id == profile_id
@@ -387,7 +391,7 @@ def test_recommendation_service_persists_rows(
     assert row.kind == "missingness_treatment"
     assert row.severity == "high"
     assert row.preview_only is True
-    assert row.operation_kind == "drop_column"
+    assert row.operation_kind in {"drop_column", "impute_missing"}
     assert row.affected_columns == ["id"]
     assert isinstance(row.components, dict)
     assert row.components["score"]["score"] == pytest.approx(72.5)
@@ -494,8 +498,8 @@ def test_recommendation_service_list_for_dataset(
     )
     service.recommend(dataset_id)
     items, total = service.list_for_dataset(dataset_id, offset=0, limit=10)
-    assert total == 1
-    assert len(items) == 1
+    assert total == 2
+    assert len(items) == 2
 
 
 def test_recommendation_service_get_recommendation_returns_row(
@@ -532,14 +536,14 @@ def test_recommendation_rerun_replaces_previous_rows_and_filters_by_profile(
         settings=settings,
     )
     first = service.recommend(dataset_id)
-    first_id = first[0].id
+    first_ids = {row.id for row in first}
 
     second = service.recommend(dataset_id)
-    assert len(second) == 1
-    assert second[0].id != first_id
+    assert len(second) == 2
+    assert {row.id for row in second}.isdisjoint(first_ids)
 
     items, total = service.list_for_dataset(
         dataset_id, offset=0, limit=10, profile_id=profile_id
     )
-    assert total == 1
-    assert [row.id for row in items] == [second[0].id]
+    assert total == 2
+    assert {row.id for row in items} == {row.id for row in second}

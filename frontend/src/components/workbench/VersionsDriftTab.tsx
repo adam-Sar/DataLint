@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Download, GitCommitHorizontal, GitCompare, Play } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Download, GitCommitHorizontal, GitCompare, Play } from "lucide-react";
 import { datasetsApi } from "@/api/endpoints";
 import {
   isNotReadyConflict,
@@ -12,6 +12,7 @@ import {
   useDatasetVersions,
   useVersionRows,
 } from "@/api/hooks";
+import VersionDiffPane from "./VersionDiffPane";
 import type {
   DatasetProfileResponse,
   DatasetRowsPreviewResponse,
@@ -48,7 +49,7 @@ import {
   shortHash,
 } from "@/lib/utils";
 
-type ComparePane = "results" | "schema" | "rows" | "drift";
+type ComparePane = "changes" | "results" | "schema" | "rows" | "drift";
 
 function psiSeverity(psi: number): {
   label: string;
@@ -262,17 +263,25 @@ function RowsPreviewCard({
   datasetId,
   version,
   data,
+  otherRows,
   isLoading,
   error,
   pageOffset,
+  sortBy,
+  sortDir,
+  onToggleSort,
 }: {
   title: string;
   datasetId: string;
   version: DatasetVersionResponse;
   data?: DatasetRowsPreviewResponse;
+  otherRows?: Record<string, unknown>[];
   isLoading: boolean;
   error: unknown;
   pageOffset: number;
+  sortBy: string;
+  sortDir: "asc" | "desc";
+  onToggleSort: (col: string) => void;
 }) {
   return (
     <Card className="overflow-hidden">
@@ -307,37 +316,76 @@ function RowsPreviewCard({
           <TableHeader>
             <TableRow>
               <TableHead className="w-10 text-right font-mono">#</TableHead>
-              {data.columns.map((col) => (
-                <TableHead key={col} className="whitespace-nowrap font-mono">
-                  {col}
-                </TableHead>
-              ))}
+              {data.columns.map((col) => {
+                const isSorted = sortBy === col;
+                return (
+                  <TableHead key={col} className="whitespace-nowrap font-mono">
+                    <button
+                      type="button"
+                      onClick={() => onToggleSort(col)}
+                      className={cn(
+                        "inline-flex items-center gap-1 hover:text-[var(--text-primary)] cursor-pointer",
+                        isSorted && "font-semibold text-[var(--accent-primary)]",
+                      )}
+                      title={`Order both tables by ${col}`}
+                    >
+                      <span>{col}</span>
+                      {isSorted ? (
+                        sortDir === "asc" ? (
+                          <ArrowUp className="h-3 w-3" />
+                        ) : (
+                          <ArrowDown className="h-3 w-3" />
+                        )
+                      ) : (
+                        <ArrowUpDown className="h-3 w-3 opacity-35" />
+                      )}
+                    </button>
+                  </TableHead>
+                );
+              })}
             </TableRow>
           </TableHeader>
           <TableBody>
-            {data.rows.map((row, idx) => (
-              <TableRow key={pageOffset + idx + 1}>
-                <TableCell className="text-right font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                  {pageOffset + idx + 1}
-                </TableCell>
-                {data.columns.map((col) => {
-                  const val = row[col];
-                  return (
-                    <TableCell
-                      key={col}
-                      className="max-w-[180px] truncate font-mono text-[12px]"
-                      title={val === null || val === undefined ? "null" : String(val)}
-                    >
-                      {val === null || val === undefined ? (
-                        <span className="italic text-[var(--text-muted)]">null</span>
-                      ) : (
-                        String(val)
-                      )}
-                    </TableCell>
-                  );
-                })}
-              </TableRow>
-            ))}
+            {data.rows.map((row, idx) => {
+              const peerRow = otherRows?.[idx];
+              return (
+                <TableRow key={pageOffset + idx + 1}>
+                  <TableCell className="text-right font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                    {pageOffset + idx + 1}
+                  </TableCell>
+                  {data.columns.map((col) => {
+                    const val = row[col];
+                    const peerVal = peerRow ? peerRow[col] : undefined;
+                    const differs =
+                      peerRow !== undefined &&
+                      col in peerRow &&
+                      String(val ?? "__NULL__") !== String(peerVal ?? "__NULL__");
+                    return (
+                      <TableCell
+                        key={col}
+                        className={cn(
+                          "max-w-[180px] truncate font-mono text-[12px]",
+                          differs && "bg-[#fffbeb] font-medium text-[var(--text-primary)]",
+                        )}
+                        title={
+                          differs
+                            ? `Differs from peer row (${peerVal === null || peerVal === undefined ? "null" : String(peerVal)})`
+                            : val === null || val === undefined
+                              ? "null"
+                              : String(val)
+                        }
+                      >
+                        {val === null || val === undefined ? (
+                          <span className="italic text-[var(--text-muted)]">null</span>
+                        ) : (
+                          String(val)
+                        )}
+                      </TableCell>
+                    );
+                  })}
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       )}
@@ -361,8 +409,11 @@ export default function VersionsDriftTab({ datasetId }: { datasetId: string }) {
   const [selectedComparisonId, setSelectedComparisonId] = useState<string | null>(
     null,
   );
-  const [pane, setPane] = useState<ComparePane>("results");
+  const [pane, setPane] = useState<ComparePane>("changes");
   const [rowsPage, setRowsPage] = useState(1);
+  const [sortBy, setSortBy] = useState<string>("");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
+  const [sortInitializedFor, setSortInitializedFor] = useState<string>("");
   const [analyzingLatest, setAnalyzingLatest] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<unknown>(null);
 
@@ -399,12 +450,16 @@ export default function VersionsDriftTab({ datasetId }: { datasetId: string }) {
     Boolean(targetId && targetProfileQuery.data?.profile_id),
   );
 
+  const activeSortBy = sortBy && sortBy !== "__file_order__" ? sortBy : undefined;
+
   const baseRowsQuery = useVersionRows(
     datasetId,
     baseId,
     rowsPage,
     25,
     pane === "rows" && Boolean(baseId),
+    activeSortBy,
+    sortDir,
   );
   const targetRowsQuery = useVersionRows(
     datasetId,
@@ -412,7 +467,53 @@ export default function VersionsDriftTab({ datasetId }: { datasetId: string }) {
     rowsPage,
     25,
     pane === "rows" && Boolean(targetId),
+    activeSortBy,
+    sortDir,
   );
+
+  const sharedRowColumns = useMemo(() => {
+    const baseCols =
+      baseRowsQuery.data?.columns ??
+      baseProfileQuery.data?.columns.map((c) => c.name) ??
+      [];
+    const targetCols = new Set(
+      targetRowsQuery.data?.columns ??
+        targetProfileQuery.data?.columns.map((c) => c.name) ??
+        [],
+    );
+    if (targetCols.size === 0) return baseCols;
+    return baseCols.filter((c) => targetCols.has(c));
+  }, [
+    baseRowsQuery.data?.columns,
+    targetRowsQuery.data?.columns,
+    baseProfileQuery.data?.columns,
+    targetProfileQuery.data?.columns,
+  ]);
+
+  // Default to deterministic shared-column ordering so side-by-side rows align immediately.
+  useEffect(() => {
+    const pairKey = `${baseId}:${targetId}`;
+    if (!baseId || !targetId || sortInitializedFor === pairKey) return;
+    if (sharedRowColumns.length > 0) {
+      const idCol =
+        sharedRowColumns.find((c) => /(^id$|_id$|uuid|code|key)/i.test(c)) ??
+        sharedRowColumns[0];
+      setSortBy(idCol);
+      setSortDir("asc");
+      setSortInitializedFor(pairKey);
+    }
+  }, [baseId, targetId, sharedRowColumns, sortInitializedFor]);
+
+  const handleToggleSort = (col: string) => {
+    setSortInitializedFor(`${baseId}:${targetId}`);
+    if (sortBy === col) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setSortBy(col);
+      setSortDir("asc");
+    }
+    setRowsPage(1);
+  };
 
   const activeComparison =
     comparisons.find(
@@ -636,9 +737,10 @@ export default function VersionsDriftTab({ datasetId }: { datasetId: string }) {
             >
               {(
                 [
+                  ["changes", "Changes & Diff"],
+                  ["rows", "Datasets side-by-side"],
                   ["results", "Results side-by-side"],
                   ["schema", "Schema side-by-side"],
-                  ["rows", "Datasets side-by-side"],
                   ["drift", "Distribution drift"],
                 ] as const
               ).map(([id, label]) => (
@@ -658,6 +760,14 @@ export default function VersionsDriftTab({ datasetId }: { datasetId: string }) {
               ))}
             </div>
           </div>
+
+          {pane === "changes" && (
+            <VersionDiffPane
+              datasetId={datasetId}
+              baseVersion={baseVersion}
+              targetVersion={targetVersion}
+            />
+          )}
 
           {pane === "results" && (
             <div className="space-y-4">
@@ -735,24 +845,79 @@ export default function VersionsDriftTab({ datasetId }: { datasetId: string }) {
 
           {pane === "rows" && (
             <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-card)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5">
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  Synchronized ordering across Base and Target tables (amber cells differ by row position).
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[12px] text-[var(--text-muted)]">Order by</span>
+                  <Select
+                    value={sortBy || "__file_order__"}
+                    onValueChange={(val) => {
+                      setSortInitializedFor(`${baseId}:${targetId}`);
+                      setSortBy(val === "__file_order__" ? "" : val);
+                      setRowsPage(1);
+                    }}
+                  >
+                    <SelectTrigger className="h-8 w-44 text-[12px] font-mono">
+                      <SelectValue placeholder="File order" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__file_order__">File order (raw)</SelectItem>
+                      {sharedRowColumns.map((col) => (
+                        <SelectItem key={col} value={col} className="font-mono text-[12px]">
+                          {col}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!activeSortBy}
+                    onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+                  >
+                    {sortDir === "asc" ? (
+                      <>
+                        <ArrowUp className="h-3.5 w-3.5" />
+                        <span>Asc</span>
+                      </>
+                    ) : (
+                      <>
+                        <ArrowDown className="h-3.5 w-3.5" />
+                        <span>Desc</span>
+                      </>
+                    )}
+                  </Button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
                 <RowsPreviewCard
                   title={`Base · v${baseVersion.version_number}`}
                   datasetId={datasetId}
                   version={baseVersion}
                   data={baseRowsQuery.data}
+                  otherRows={targetRowsQuery.data?.rows}
                   isLoading={baseRowsQuery.isLoading}
                   error={baseRowsQuery.error}
                   pageOffset={(rowsPage - 1) * 25}
+                  sortBy={sortBy}
+                  sortDir={sortDir}
+                  onToggleSort={handleToggleSort}
                 />
                 <RowsPreviewCard
                   title={`Target · v${targetVersion.version_number}`}
                   datasetId={datasetId}
                   version={targetVersion}
                   data={targetRowsQuery.data}
+                  otherRows={baseRowsQuery.data?.rows}
                   isLoading={targetRowsQuery.isLoading}
                   error={targetRowsQuery.error}
                   pageOffset={(rowsPage - 1) * 25}
+                  sortBy={sortBy}
+                  sortDir={sortDir}
+                  onToggleSort={handleToggleSort}
                 />
               </div>
 
@@ -865,7 +1030,27 @@ export default function VersionsDriftTab({ datasetId }: { datasetId: string }) {
                           return (
                             <TableRow key={cd.column}>
                               <TableCell className="font-mono text-[12px]">
-                                {cd.column}
+                                <div>{cd.column}</div>
+                                {(cd.base_top_values.length > 0 ||
+                                  cd.target_top_values.length > 0) && (
+                                  <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-[var(--text-muted)]">
+                                    <span>
+                                      Base:{" "}
+                                      {cd.base_top_values
+                                        .slice(0, 3)
+                                        .map((v) => `${v.value} (${v.count ?? "-"})`)
+                                        .join(", ")}
+                                    </span>
+                                    <span>·</span>
+                                    <span>
+                                      Target:{" "}
+                                      {cd.target_top_values
+                                        .slice(0, 3)
+                                        .map((v) => `${v.value} (${v.count ?? "-"})`)
+                                        .join(", ")}
+                                    </span>
+                                  </div>
+                                )}
                               </TableCell>
                               <TableCell className="text-right font-mono text-[12px] tabular-nums font-medium">
                                 {cd.psi.toFixed(3)}

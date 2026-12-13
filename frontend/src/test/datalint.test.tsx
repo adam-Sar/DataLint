@@ -15,6 +15,7 @@ import FindingsTab from "@/components/workbench/FindingsTab";
 import ProfileTab from "@/components/workbench/ProfileTab";
 import QualityScoreTab from "@/components/workbench/QualityScoreTab";
 import RecommendationsTab from "@/components/workbench/RecommendationsTab";
+import VersionsDriftTab from "@/components/workbench/VersionsDriftTab";
 import { AgentChatPanel } from "@/components/agent/AgentChatPanel";
 
 function renderWithQuery(ui: React.ReactNode) {
@@ -951,5 +952,246 @@ describe("SpotArtwork & AnimatedTraySprite", () => {
     expect(screen.getByRole("img", { name: /set-square triangle/i })).toBeInTheDocument();
     expect(screen.getByRole("img", { name: /emerald inspection seal/i })).toBeInTheDocument();
     expect(screen.getByRole("img", { name: /sliding cobalt caliper/i })).toBeInTheDocument();
+  });
+});
+
+describe("VersionsDriftTab Changes & Diff + Synchronized Ordering", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders row/cell changes & transitions and requests synchronized sort_by on side-by-side rows", async () => {
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(url);
+
+      if (url.includes("/versions/diff")) {
+        return new Response(
+          JSON.stringify({
+            dataset_id: "ds-1",
+            base_version_id: "ver-1",
+            target_version_id: "ver-2",
+            mode: "keyed",
+            key_columns: ["id"],
+            suggested_key_columns: ["id"],
+            base_columns: ["id", "city"],
+            target_columns: ["id", "city"],
+            shared_columns: ["id", "city"],
+            summary: {
+              base_rows: 2,
+              target_rows: 2,
+              row_delta: 0,
+              added_rows: 1,
+              removed_rows: 1,
+              modified_rows: 1,
+              unchanged_rows: 0,
+              changed_cells: 1,
+              sampled: false,
+              sample_limit: 25000,
+            },
+            column_changes: [
+              {
+                column: "city",
+                change_type: "shared",
+                base_dtype: "String",
+                target_dtype: "String",
+                nulls_base: 0,
+                nulls_target: 0,
+                nulls_delta: 0,
+                distinct_base: 2,
+                distinct_target: 2,
+                modified_cells_count: 1,
+                top_transitions: [{ from_value: "paris", to_value: "Paris", count: 1 }],
+              },
+            ],
+            findings_delta: {
+              resolved_count: 1,
+              introduced_count: 0,
+              persisting_count: 0,
+              items: [],
+            },
+            rows: [
+              {
+                status: "modified",
+                key: { id: 1 },
+                base_row_index: 0,
+                target_row_index: 0,
+                changed_columns: ["city"],
+                cell_diffs: { city: { before: "paris", after: "Paris" } },
+                base_row: { id: 1, city: "paris" },
+                target_row: { id: 1, city: "Paris" },
+              },
+            ],
+            pagination: { page: 1, page_size: 25, total_items: 1, total_pages: 1 },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.includes("/rows")) {
+        return new Response(
+          JSON.stringify({
+            dataset_id: "ds-1",
+            version_id: url.includes("ver-2") ? "ver-2" : "ver-1",
+            columns: ["id", "city"],
+            rows: [{ id: 1, city: url.includes("ver-2") ? "Paris" : "paris" }],
+            pagination: { page: 1, page_size: 25, total_items: 2, total_pages: 1 },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith("/versions?page=1&page_size=100")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: "ver-2",
+                version_number: 2,
+                format: "csv",
+                status: "stored",
+                original_filename: "cities.csv",
+                media_type: "text/csv",
+                size_bytes: 64,
+                row_count: 2,
+                column_count: 2,
+                content_sha256: "b".repeat(64),
+                created_at: "2026-08-01T10:00:00Z",
+                columns: [
+                  { name: "id", ordinal_position: 1, physical_type: "Int64", logical_type: "integer", nullable: false },
+                  { name: "city", ordinal_position: 2, physical_type: "String", logical_type: "string", nullable: false },
+                ],
+              },
+              {
+                id: "ver-1",
+                version_number: 1,
+                format: "csv",
+                status: "stored",
+                original_filename: "cities.csv",
+                media_type: "text/csv",
+                size_bytes: 64,
+                row_count: 2,
+                column_count: 2,
+                content_sha256: "a".repeat(64),
+                created_at: "2026-08-01T09:00:00Z",
+                columns: [
+                  { name: "id", ordinal_position: 1, physical_type: "Int64", logical_type: "integer", nullable: false },
+                  { name: "city", ordinal_position: 2, physical_type: "String", logical_type: "string", nullable: false },
+                ],
+              },
+            ],
+            pagination: { page: 1, page_size: 100, total_items: 2, total_pages: 1 },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.includes("/lineage")) {
+        return new Response(JSON.stringify({ dataset_id: "ds-1", edges: [] }), { status: 200 });
+      }
+      if (url.includes("/comparisons")) {
+        return new Response(
+          JSON.stringify({ items: [], pagination: { page: 1, page_size: 50, total_items: 0, total_pages: 0 } }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ error: { code: "not_found", message: "missing" } }), { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    renderWithQuery(<VersionsDriftTab datasetId="ds-1" />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Column change breakdown & value transitions/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText("-1 fixed")).toBeInTheDocument();
+    expect(screen.getAllByText("paris").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Paris").length).toBeGreaterThanOrEqual(1);
+
+    await user.click(screen.getByRole("button", { name: "Datasets side-by-side" }));
+    await waitFor(() => {
+      expect(
+        requestedUrls.some((u) => u.includes("/rows") && u.includes("sort_by=id")),
+      ).toBe(true);
+    });
+  });
+
+  it("supports Rule-based vs AI selection, large-file warning, cancel button, and pressed state during Run analysis", async () => {
+    const requestedPosts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (init?.method === "POST" && url.includes("/recommendations")) {
+        requestedPosts.push(url);
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          items: [],
+          pagination: { page: 1, page_size: 50, total_items: 0, total_pages: 0 },
+        }),
+        { status: 200 },
+      );
+    });
+
+    const user = userEvent.setup();
+    const { rerender } = renderWithQuery(
+      <RecommendationsTab
+        datasetId="ds-1"
+        activeVersionId="ver-1"
+        activeProfileId="prof-1"
+        latestVersionId="ver-1"
+        isLatestVersion
+        detectionsReady
+        isLargeDataset
+        datasetSummary={{ rowCount: 100000, sizeBytes: 18 * 1024 * 1024 }}
+        onInspectFinding={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Very large file/i)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Rule-based recommendations/i }));
+    await user.click(screen.getByRole("button", { name: /Run recommendations/i }));
+    await waitFor(() => {
+      expect(
+        requestedPosts.some((u) => u.includes("/recommendations?mode=rules")),
+      ).toBe(true);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Recommendation generation canceled/i)).toBeInTheDocument();
+    });
+
+    rerender(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter>
+          <RecommendationsTab
+            datasetId="ds-1"
+            activeVersionId="ver-1"
+            activeProfileId="prof-1"
+            latestVersionId="ver-1"
+            isLatestVersion
+            detectionsReady
+            isAnalysisRunning
+            onInspectFinding={() => {}}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      const pressedBtns = screen.getAllByRole("button", { name: /Analysis running/i });
+      expect(pressedBtns.length).toBeGreaterThanOrEqual(1);
+      expect(pressedBtns[0]).toBeDisabled();
+      expect(pressedBtns[0]).toHaveAttribute("aria-pressed", "true");
+    });
   });
 });

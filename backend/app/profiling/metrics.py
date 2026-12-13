@@ -12,6 +12,7 @@ import polars as pl
 
 from app.ingestion.exceptions import InvalidDatasetFileError
 from app.ingestion.readers.base import DatasetMetadataReader
+from app.ingestion.readers.csv import read_csv_resilient
 from app.ingestion.types import DatasetFormat
 from app.profiling.types import (
     ColumnProfileResult,
@@ -264,10 +265,9 @@ class _PolarsFrameBuilder:
     ) -> tuple[pl.DataFrame, int, ColumnSamplingFlag]:
         try:
             if dataset_format == DatasetFormat.CSV:
-                frame = pl.read_csv(
+                frame = read_csv_resilient(
                     path,
                     infer_schema_length=self.csv_infer_length,
-                    try_parse_dates=True,
                 )
             elif dataset_format == DatasetFormat.PARQUET:
                 frame = pl.read_parquet(path)

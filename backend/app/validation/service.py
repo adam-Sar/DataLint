@@ -290,7 +290,7 @@ class ValidationService:
         profile_id: UUID,
         preview: Any,
     ) -> dict[str, Any]:
-        return {
+        components: dict[str, Any] = {
             "dataset_id": str(recommendation.dataset_id),
             "dataset_version_id": str(version.id),
             "profile_id": str(profile_id),
@@ -304,6 +304,11 @@ class ValidationService:
             "preview_status": preview.status.value,
             "formula_version": VALIDATION_FORMULA_VERSION,
         }
+        if getattr(preview, "checks", None):
+            components["checks"] = list(preview.checks)
+        if getattr(preview, "schema_changes", None):
+            components["schema_changes"] = dict(preview.schema_changes)
+        return components
 
 
 def validation_to_dict(row: Any) -> dict[str, Any]:

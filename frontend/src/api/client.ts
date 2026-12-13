@@ -102,7 +102,15 @@ export async function requestJson<T>(
       credentials: init.credentials ?? "include",
       headers,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new DataLintApiError({
+        status: 0,
+        code: "request_canceled",
+        message: "Request canceled.",
+        requestId: clientRequestId,
+      });
+    }
     throw new DataLintApiError({
       status: 0,
       code: "network_error",

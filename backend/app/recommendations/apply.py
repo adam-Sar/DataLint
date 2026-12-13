@@ -23,6 +23,7 @@ from app.db.repositories.findings import FindingRepository
 from app.db.repositories.profiles import ProfileRepository
 from app.db.repositories.recommendations import RecommendationRepository
 from app.detection.service import DetectionService
+from app.ingestion.readers.csv import read_csv_resilient
 from app.ingestion.readers.registry import MetadataReaderRegistry
 from app.ingestion.types import DatasetFormat, DatasetVersionStatus, StagedUpload
 from app.profiling.metrics import DatasetProfiler
@@ -35,6 +36,7 @@ from app.recommendations.exceptions import (
 from app.recommendations.operations import (
     ColumnFilter,
     compile_polars_filter,
+    execute_sql_transform,
     validate_filter_columns,
 )
 from app.recommendations.types import OperationKind
@@ -81,6 +83,10 @@ def apply_operation_to_frame(
             if missing:
                 raise InvalidRecommendationStateError("column_not_found")
         return frame.unique(subset=subset, keep=keep_val, maintain_order=True)
+
+    if operation_kind is OperationKind.SQL_TRANSFORM:
+        sql = str(params.get("sql") or "")
+        return execute_sql_transform(frame, sql)
 
     if operation_kind is OperationKind.FILTER_ROWS:
         raw_filters = params.get("filters") or []
@@ -501,10 +507,9 @@ class RecommendationApplyService:
     def _read_full_frame(self, path: Path, fmt: DatasetFormat) -> pl.DataFrame:
         try:
             if fmt is DatasetFormat.CSV:
-                return pl.read_csv(
+                return read_csv_resilient(
                     path,
                     infer_schema_length=self.settings.csv_infer_schema_length,
-                    try_parse_dates=True,
                 )
             if fmt is DatasetFormat.PARQUET:
                 return pl.read_parquet(path)

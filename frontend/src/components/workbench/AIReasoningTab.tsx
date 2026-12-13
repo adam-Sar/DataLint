@@ -28,6 +28,7 @@ interface AIReasoningTabProps {
   autoPrompt?: string | null;
   onInspectFinding: (findingId: string) => void;
   onOpenRecommendations?: () => void;
+  onAutoPromptConsumed?: () => void;
   onApplied?: () => void;
 }
 
@@ -45,6 +46,7 @@ export default function AIReasoningTab({
   autoPrompt,
   onInspectFinding,
   onOpenRecommendations,
+  onAutoPromptConsumed,
   onApplied,
 }: AIReasoningTabProps) {
   const interpretationsQuery = useInterpretations(
@@ -57,16 +59,41 @@ export default function AIReasoningTab({
   const { runInterpretation, invalidateWorkbench } = useDatasetMutations(datasetId);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [forceNewDraft, setForceNewDraft] = useState(false);
 
   useEffect(() => {
     setSelectedIdx(0);
     setActiveThreadId(null);
+    setForceNewDraft(false);
   }, [datasetId, versionId, activeProfileId]);
+
+  useEffect(() => {
+    if (focusRecommendationId || autoPrompt) {
+      setActiveThreadId(null);
+      setForceNewDraft(false);
+    }
+  }, [focusRecommendationId, autoPrompt]);
 
   const runs = !versionId || activeProfileId ? (interpretationsQuery.data?.items ?? []) : [];
   const active = runs[selectedIdx] ?? runs[0] ?? null;
   const threads = threadsQuery.data ?? [];
-  const resolvedThreadId = activeThreadId ?? (autoPrompt ? null : threads[0]?.thread_id ?? null);
+  const existingRecThread = focusRecommendationId
+    ? threads.find((t) => t.focus_recommendation_id === focusRecommendationId) ?? null
+    : null;
+  useEffect(() => {
+    if (autoPrompt && !threadsQuery.isLoading && existingRecThread) {
+      onAutoPromptConsumed?.();
+    }
+  }, [autoPrompt, threadsQuery.isLoading, existingRecThread, onAutoPromptConsumed]);
+  const resolvedThreadId = forceNewDraft
+    ? null
+    : (activeThreadId ??
+      existingRecThread?.thread_id ??
+      (autoPrompt ? null : (threads[0]?.thread_id ?? null)));
+  const effectiveAutoPrompt =
+    !autoPrompt || threadsQuery.isLoading || Boolean(existingRecThread) || forceNewDraft
+      ? null
+      : autoPrompt;
   const focusedRec =
     recommendations.find((r) => r.recommendation_id === focusRecommendationId) ?? null;
 
@@ -84,9 +111,13 @@ export default function AIReasoningTab({
             versionNumber={versionNumber}
             focusRecommendationId={focusRecommendationId}
             focusRecommendationTitle={focusedRec?.title ?? null}
-            autoPrompt={autoPrompt}
+            autoPrompt={effectiveAutoPrompt}
             threadId={resolvedThreadId}
-            onThreadChange={setActiveThreadId}
+            onThreadChange={(nextId) => {
+              setForceNewDraft(false);
+              setActiveThreadId(nextId);
+            }}
+            onAutoPromptConsumed={onAutoPromptConsumed}
             onApplied={() => {
               invalidateWorkbench();
               onApplied?.();
@@ -101,7 +132,10 @@ export default function AIReasoningTab({
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setActiveThreadId(null)}
+              onClick={() => {
+                setForceNewDraft(true);
+                setActiveThreadId(null);
+              }}
               title="New conversation"
             >
               <MessageSquarePlus className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -118,7 +152,10 @@ export default function AIReasoningTab({
                 <button
                   key={t.thread_id}
                   type="button"
-                  onClick={() => setActiveThreadId(t.thread_id)}
+                  onClick={() => {
+                    setForceNewDraft(false);
+                    setActiveThreadId(t.thread_id);
+                  }}
                   className={`w-full rounded-[var(--radius-control)] border px-3 py-2 text-left text-[12px] transition-colors cursor-pointer ${
                     t.thread_id === resolvedThreadId
                       ? "border-[#bfdbfe] bg-[var(--accent-subtle)]"

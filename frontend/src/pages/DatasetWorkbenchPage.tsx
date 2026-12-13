@@ -138,7 +138,11 @@ export default function DatasetWorkbenchPage() {
   const [copiedSha, setCopiedSha] = useState(false);
   const pipelineAbortRef = useRef<AbortController | null>(null);
 
-  const setTab = (tab: WorkbenchTabId, extra?: Record<string, string | null>) => {
+  const setTab = (
+    tab: WorkbenchTabId,
+    extra?: Record<string, string | null>,
+    opts?: { replace?: boolean; preserveScroll?: boolean },
+  ) => {
     const next = new URLSearchParams(searchParams);
     next.set("tab", tab);
     if (extra) {
@@ -147,7 +151,10 @@ export default function DatasetWorkbenchPage() {
         else next.set(k, v);
       }
     }
-    setSearchParams(next);
+    setSearchParams(next, opts?.replace ? { replace: true } : undefined);
+    if (!opts?.preserveScroll) {
+      window.scrollTo(0, 0);
+    }
   };
 
   const runFullPipeline = async () => {
@@ -748,6 +755,9 @@ export default function DatasetWorkbenchPage() {
             }
             onOpenRecommendations={() =>
               setTab("recommendations", { rec: null, autoprompt: null })
+            }
+            onAutoPromptConsumed={() =>
+              setTab("ai", { autoprompt: null }, { replace: true, preserveScroll: true })
             }
             onApplied={() => setSelectedVersionId("")}
           />

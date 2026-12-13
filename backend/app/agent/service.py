@@ -382,7 +382,8 @@ class AgentService:
             "and propose concrete, verified recommendations via `propose_recommendation` "
             "(prefer `sql_transform` with Polars `SELECT ... FROM dataset ...` or specific typed ops over `review`; up to 10 recommendations total). "
             "Whenever proposing `sql_transform`, also provide `validation_checks` (1-3 read-only SELECT assertions on the transformed `dataset`), "
-            "`expected_columns`, and `expected_row_change` so the premised validation is pre-computed and ready before the user clicks Validate."
+            "`expected_columns`, and `expected_row_change` so the premised validation is pre-computed and ready before the user clicks Validate. "
+            "If the dataset has zero actionable defects after inspection, still persist one `info` `review` recommendation (`kind=\"pipeline_review\"`) confirming what checks passed so the audit has a persisted outcome."
         )
         run_agent_chat_turn(
             chat_model=chat_model,
@@ -393,6 +394,21 @@ class AgentService:
             max_tool_steps=self.settings.agent_max_tool_steps,
             acc=acc,
         )
+        if not acc.proposed_recommendation_ids:
+            run_agent_chat_turn(
+                chat_model=chat_model,
+                tools=tools,
+                context_summary=context_summary,
+                history_messages=[],
+                user_content=(
+                    f"{audit_prompt}\n\n"
+                    "IMPORTANT: Your previous pass did not call `propose_recommendation`. "
+                    "Call `propose_recommendation` now for your verified fix(es) — or at minimum one `info` `review` "
+                    "confirmation if no changes are needed — before concluding."
+                ),
+                max_tool_steps=8,
+                acc=acc,
+            )
         if not acc.proposed_recommendation_ids:
             return []
         uuids = [UUID(rid) for rid in acc.proposed_recommendation_ids]

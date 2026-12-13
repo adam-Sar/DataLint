@@ -70,13 +70,13 @@ class RecommendationRepository:
         profile_id: UUID | None = None,
     ) -> tuple[Sequence[Recommendation], int]:
         base_filter = Recommendation.dataset_id == dataset_id
-        if profile_id is not None:
-            base_filter = base_filter & (Recommendation.profile_id == profile_id)
-        elif version_id is not None:
+        if version_id is not None:
             profile_ids_stmt = select(DatasetProfile.id).where(
                 DatasetProfile.dataset_version_id == version_id
             )
             base_filter = base_filter & Recommendation.profile_id.in_(profile_ids_stmt)
+        elif profile_id is not None:
+            base_filter = base_filter & (Recommendation.profile_id == profile_id)
         total = (
             self.session.scalar(
                 select(func.count()).select_from(Recommendation).where(base_filter)

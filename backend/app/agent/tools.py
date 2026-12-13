@@ -489,6 +489,7 @@ def build_agent_context_summary(
         }
         if version is not None
         else None,
+        "focus_recommendation": focus_rec_payload,
         "versions": [
             {
                 "id": str(v.id),
@@ -546,7 +547,6 @@ def build_agent_context_summary(
             }
             for r in recs
         ],
-        "focus_recommendation": focus_rec_payload,
     }
 
 
@@ -859,6 +859,45 @@ def build_agent_tools(
     def run_analysis_stage(dataset_id: str | None = None) -> str:
         """Run deterministic Polars profile, anomaly detection, and quality scoring on the latest version."""
         ds_id, version = _resolve_target(dataset_id, None)
+        existing_profile = profile_repo.get_latest_for_version(version.id)
+        if existing_profile is not None:
+            existing_findings = list(
+                session.scalars(
+                    select(Finding).where(Finding.profile_id == existing_profile.id)
+                ).all()
+            )
+            if not existing_findings:
+                existing_findings = list(detection_svc.detect_profile(existing_profile.id))
+            score = session.scalar(
+                select(QualityScore)
+                .where(QualityScore.dataset_version_id == version.id)
+                .order_by(QualityScore.created_at.desc())
+                .limit(1)
+            )
+            if score is None and existing_findings:
+                score = scoring_svc.score_profile(existing_profile.id)
+            score_payload = (
+                {
+                    "score": float(score.score),
+                    "grade": score.grade.value if hasattr(score.grade, "value") else score.grade,
+                }
+                if score is not None
+                else None
+            )
+            acc.record(
+                "run_analysis_stage",
+                f"Checked v{version.version_number}: {len(existing_findings)} finding(s)",
+            )
+            return _dump(
+                {
+                    "version_number": version.version_number,
+                    "profile_id": str(existing_profile.id),
+                    "finding_count": len(existing_findings),
+                    "score": score_payload,
+                    "reused_existing_profile": True,
+                }
+            )
+
         profile = profiling_svc.profile_latest_version(ds_id)
         findings = detection_svc.detect_profile(profile.id)
         score_payload: dict[str, Any] | None = None

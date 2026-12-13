@@ -11,6 +11,7 @@ import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { SpotArtwork } from "@/components/common/SpotArtwork";
 import AuthPage from "@/pages/AuthPage";
+import AIReasoningTab from "@/components/workbench/AIReasoningTab";
 import DatasetsCatalogPage from "@/pages/DatasetsCatalogPage";
 import { UploadDatasetModal } from "@/components/datasets/UploadDatasetModal";
 import { AppShell } from "@/components/layout/AppShell";
@@ -1346,5 +1347,101 @@ describe("Upload filename reset, collapsed logo expand, and dataset rename", () 
     await user.click(screen.getByRole("button", { name: "Save dataset name" }));
 
     expect(await screen.findByText("fresh_orders")).toBeInTheDocument();
+  });
+
+  it("reuses an existing recommendation thread without creating duplicate chats", async () => {
+    const postUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (init?.method === "POST") {
+        postUrls.push(url);
+      }
+      if (url.includes("/interpretations")) {
+        return new Response(
+          JSON.stringify({
+            items: [],
+            pagination: { page: 1, page_size: 20, total_items: 0, total_pages: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/agent/threads?dataset_id=ds-1") || url.includes("/agent/threads?dataset_id=ds-1")) {
+        return new Response(
+          JSON.stringify([
+            {
+              thread_id: "thread-rec-1",
+              dataset_id: "ds-1",
+              dataset_version_id: "ver-1",
+              focus_recommendation_id: "rec-1",
+              title: "Review: Existing rec thread",
+              provider_name: "gemini",
+              model_name: "gemini-3.5-flash-lite",
+              created_at: "2026-12-13T10:00:00Z",
+              updated_at: "2026-12-13T10:01:00Z",
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/agent/threads/thread-rec-1")) {
+        return new Response(
+          JSON.stringify({
+            thread_id: "thread-rec-1",
+            dataset_id: "ds-1",
+            dataset_version_id: "ver-1",
+            focus_recommendation_id: "rec-1",
+            title: "Review: Existing rec thread",
+            provider_name: "gemini",
+            model_name: "gemini-3.5-flash-lite",
+            created_at: "2026-12-13T10:00:00Z",
+            updated_at: "2026-12-13T10:01:00Z",
+            messages: [
+              {
+                message_id: "m1",
+                thread_id: "thread-rec-1",
+                role: "user",
+                content: "Explain rec-1",
+                tool_events: [],
+                proposed_recommendation_ids: [],
+                pending_action: null,
+                created_at: "2026-12-13T10:00:00Z",
+              },
+              {
+                message_id: "m2",
+                thread_id: "thread-rec-1",
+                role: "assistant",
+                content: "Existing explanation ready.",
+                tool_events: [],
+                proposed_recommendation_ids: [],
+                pending_action: null,
+                created_at: "2026-12-13T10:01:00Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    const consumed = vi.fn();
+    renderWithQuery(
+      <AIReasoningTab
+        datasetId="ds-1"
+        datasetName="full_aligned"
+        versionId="ver-1"
+        activeProfileId="prof-1"
+        detectionsReady
+        findings={[]}
+        focusRecommendationId="rec-1"
+        autoPrompt='Explain recommendation "rec-1"'
+        onAutoPromptConsumed={consumed}
+        onInspectFinding={() => {}}
+      />,
+    );
+
+    expect(await screen.findByText("Existing explanation ready.")).toBeInTheDocument();
+    expect(postUrls).toEqual([]);
+    expect(consumed).toHaveBeenCalled();
   });
 });

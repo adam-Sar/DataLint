@@ -29,6 +29,7 @@ interface AgentChatPanelProps {
   autoPrompt?: string | null;
   threadId?: string | null;
   onThreadChange?: (threadId: string) => void;
+  onAutoPromptConsumed?: () => void;
   onApplied?: (res: ApplyRecommendationResponse) => void;
   onOpenRecommendations?: () => void;
 }
@@ -123,6 +124,7 @@ export function AgentChatPanel({
   autoPrompt,
   threadId,
   onThreadChange,
+  onAutoPromptConsumed,
   onApplied,
   onOpenRecommendations,
 }: AgentChatPanelProps) {
@@ -132,7 +134,7 @@ export function AgentChatPanel({
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [appliedMap, setAppliedMap] = useState<Record<string, ApplyRecommendationResponse>>({});
   const autoSentKeyRef = useRef<string | null>(null);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const messagesBoxRef = useRef<HTMLDivElement | null>(null);
 
   const effectiveThreadId = threadId !== undefined ? threadId : localThreadId;
   const threadQuery = useAgentThread(effectiveThreadId ?? undefined);
@@ -156,7 +158,9 @@ export function AgentChatPanel({
   const isBusy = createThread.isPending || sendMessage.isPending;
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    const el = messagesBoxRef.current;
+    if (!el || messages.length === 0) return;
+    el.scrollTop = el.scrollHeight;
   }, [messages.length, isBusy]);
 
   const dispatchPrompt = async (
@@ -194,9 +198,10 @@ export function AgentChatPanel({
     const key = `${datasetId ?? ""}:${focusRecommendationId ?? ""}:${autoPrompt}`;
     if (autoSentKeyRef.current === key) return;
     autoSentKeyRef.current = key;
-    void dispatchPrompt(autoPrompt, { forceNewThread: true });
+    onAutoPromptConsumed?.();
+    void dispatchPrompt(autoPrompt, { forceNewThread: !effectiveThreadId });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoPrompt, datasetId, focusRecommendationId]);
+  }, [autoPrompt, datasetId, focusRecommendationId, effectiveThreadId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -258,7 +263,7 @@ export function AgentChatPanel({
           <ErrorBanner error={localError} title="Agent request failed" />
         )}
 
-        <div className="max-h-[480px] min-h-[260px] overflow-y-auto space-y-3 pr-1">
+        <div ref={messagesBoxRef} className="max-h-[480px] min-h-[260px] overflow-y-auto space-y-3 pr-1">
           {messages.length === 0 && !isBusy ? (
             <div className="rounded-[var(--radius-control)] border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)] p-5">
               <div className="flex items-start gap-4">
@@ -401,7 +406,6 @@ export function AgentChatPanel({
               Inspecting dataset and thinking...
             </div>
           )}
-          <div ref={endRef} />
         </div>
 
         {isMessageLimitReached && (

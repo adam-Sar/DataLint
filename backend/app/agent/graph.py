@@ -39,7 +39,8 @@ Rules:
    Valid filter ops: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `is_null`, `is_not_null`, `contains`, `regex_match`, `regex_not_match`.
 5. Ground `confidence` (0.1-0.99) in observed evidence (affected rate, rule clarity, and validation status).
 6. Never claim a change has been applied until the user confirms. To let the user apply a fix from chat, call `request_apply_action(recommendation_id)` so they get an explicit confirmation button.
-7. Keep answers concise, concrete, and grounded in exact numbers from tool outputs."""
+7. If `focus_recommendation` is present in `Active workspace context`, use it directly to explain and validate that recommendation (via `validate_recommendation`, `sample_dataset_rows`, or `run_sql_query`) — do NOT claim it does not exist if it is in `focus_recommendation`, and do NOT call `run_analysis_stage` when a profile already exists.
+8. Keep answers concise, concrete, and grounded in exact numbers from tool outputs."""
 
 
 class AgentGraphState(TypedDict):
@@ -119,7 +120,7 @@ def run_agent_chat_turn(
     if chat_model is None:
         return _offline_reply(context_summary=context_summary, user_content=user_content)
 
-    context_json = json.dumps(context_summary, default=str)[:16000]
+    context_json = json.dumps(context_summary, default=str)[:36000]
     system_prompt = f"{_SYSTEM_PROMPT}\n\nActive workspace context:\n{context_json}"
 
     lc_messages: list[AnyMessage] = []

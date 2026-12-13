@@ -734,3 +734,100 @@ def test_rename_dataset_updates_name_and_all_versions(
     bad_resp = client.patch(f"/datasets/{ds_id}", json={"name": "   "})
     assert bad_resp.status_code == 422
     _ = ver_id
+
+
+def test_agent_focus_recommendation_context_and_reuse_profile(
+    session: Session,
+    settings: Settings,
+) -> None:
+    from app.agent.tools import build_agent_context_summary
+    from app.db.models.profile import DatasetProfile
+    from app.db.models.recommendation import Recommendation as DbRecommendation
+    from app.db.repositories.profiles import ProfileRepository
+    from app.db.repositories.recommendations import RecommendationRepository
+    from app.profiling.metrics import DatasetProfiler
+    from app.profiling.service import ProfilingService
+
+    owner = User(email="focusctx@example.com", name="Focus", password_hash="scrypt$00$00")
+    session.add(owner)
+    session.flush()
+
+    cols = [f"col_{i:02d}" for i in range(18)]
+    csv_bytes = (",".join(cols) + "\n" + ",".join(str(i) for i in range(18)) + "\n").encode()
+    ds_id, ver_id = _ingest(session, settings, owner, name="wide_telemetry", csv_bytes=csv_bytes)
+
+    storage = LocalFileStorage(settings.storage_path)
+    prof_svc = ProfilingService(
+        session=session,
+        repository=ProfileRepository(session),
+        storage=storage,
+        profiler=DatasetProfiler(sample_size=50, csv_infer_length=50, top_values_limit=5),
+        settings=settings,
+    )
+    prof = prof_svc.profile_latest_version(ds_id)
+    rec = DbRecommendation(
+        dataset_id=ds_id,
+        profile_id=prof.id,
+        kind="schema_normalization",
+        severity="low",
+        title="Standardize Float64 precision",
+        rationale="Normalize numeric scale.",
+        affected_columns=["col_01"],
+        supporting_finding_ids=[],
+        confidence=0.85,
+        priority=30,
+        operation_kind="review",
+        operation_params={"reason": "check precision"},
+        preview_only=True,
+        formula_version="test-1.0",
+        components={},
+    )
+    session.add(rec)
+    session.commit()
+
+    ctx = build_agent_context_summary(
+        session,
+        owner_id=owner.id,
+        dataset_id=ds_id,
+        version_id=ver_id,
+        focus_recommendation_id=rec.id,
+    )
+    # focus_recommendation must appear near the top before large profile/findings payloads
+    dumped = json.dumps(ctx, default=str)
+    assert dumped.index('"focus_recommendation"') < dumped.index('"profile_summary"')
+    assert ctx["focus_recommendation"]["recommendation_id"] == str(rec.id)
+
+    acc = AgentRunAccumulator()
+    tools = {
+        t.name: t
+        for t in build_agent_tools(
+            session=session,
+            settings=settings,
+            owner_id=owner.id,
+            default_dataset_id=ds_id,
+            default_version_id=ver_id,
+            focus_recommendation_id=rec.id,
+            acc=acc,
+        )
+    }
+    stage_payload = json.loads(tools["run_analysis_stage"].invoke({}))
+    assert stage_payload["profile_id"] == str(prof.id)
+    assert stage_payload.get("reused_existing_profile") is True
+
+    # Even if a separate profile row existed for the same version, listing by version keeps recs visible
+    second_prof = DatasetProfile(
+        dataset_id=ds_id,
+        dataset_version_id=ver_id,
+        sample_size=1,
+        sampled="full",
+        started_at=prof.started_at,
+        completed_at=prof.completed_at,
+        duration_ms=1,
+    )
+    session.add(second_prof)
+    session.commit()
+    rows, total = RecommendationRepository(session).list_for_dataset(
+        ds_id, offset=0, limit=20, version_id=ver_id, profile_id=second_prof.id
+    )
+    assert total == 1
+    assert rows[0].id == rec.id

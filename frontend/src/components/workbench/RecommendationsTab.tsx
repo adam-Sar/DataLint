@@ -703,7 +703,12 @@ export default function RecommendationsTab({
                 : "border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]",
             )}
           >
-            <Bot className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+            <Bot
+              className={cn(
+                "mt-0.5 h-4 w-4 shrink-0",
+                mode === "ai" ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]",
+              )}
+            />
             <div>
               <div className="text-[12px] font-medium text-[var(--text-primary)]">
                 AI recommendations
@@ -722,11 +727,16 @@ export default function RecommendationsTab({
             className={cn(
               "flex items-start gap-2.5 rounded-[var(--radius-control)] border px-3 py-2 text-left transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed",
               mode === "rules"
-                ? "border-[var(--border-strong)] bg-[var(--bg-raised)]"
+                ? "border-[#93c5fd] bg-[var(--accent-subtle)]"
                 : "border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]",
             )}
           >
-            <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+            <Cpu
+              className={cn(
+                "mt-0.5 h-4 w-4 shrink-0",
+                mode === "rules" ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]",
+              )}
+            />
             <div>
               <div className="text-[12px] font-medium text-[var(--text-primary)]">
                 Rule-based recommendations

@@ -454,7 +454,7 @@ export default function DatasetWorkbenchPage() {
                 className={cn(
                   "rounded-[6px] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50",
                   recMode === "rules"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                    ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-[var(--shadow-xs)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                 )}
                 title="Rule-based recommendations: faster, much lower accuracy"

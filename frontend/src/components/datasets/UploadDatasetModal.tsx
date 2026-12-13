@@ -40,6 +40,7 @@ export function UploadDatasetModal({ open, onOpenChange }: UploadDatasetModalPro
 
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState("");
+  const [nameEdited, setNameEdited] = useState(false);
   const [description, setDescription] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
@@ -52,6 +53,7 @@ export function UploadDatasetModal({ open, onOpenChange }: UploadDatasetModalPro
   const reset = () => {
     setFile(null);
     setName("");
+    setNameEdited(false);
     setDescription("");
     setProgress(null);
     setValidationMessage(null);
@@ -79,8 +81,9 @@ export function UploadDatasetModal({ open, onOpenChange }: UploadDatasetModalPro
     }
 
     setFile(candidate);
-    if (!name.trim()) {
+    if (!nameEdited || !name.trim()) {
       setName(stripExtension(candidate.name).slice(0, 255));
+      setNameEdited(false);
     }
   };
 
@@ -164,7 +167,10 @@ export function UploadDatasetModal({ open, onOpenChange }: UploadDatasetModalPro
               accept=".csv,.parquet"
               className="sr-only"
               disabled={isSubmitting}
-              onChange={(e) => selectFile(e.target.files?.[0] ?? null)}
+              onChange={(e) => {
+                selectFile(e.target.files?.[0] ?? null);
+                e.currentTarget.value = "";
+              }}
             />
             {file ? (
               <div className="flex items-center gap-3 text-left">
@@ -209,7 +215,11 @@ export function UploadDatasetModal({ open, onOpenChange }: UploadDatasetModalPro
             <Input
               id="dataset-name-input"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                const nextName = e.target.value;
+                setName(nextName);
+                setNameEdited(nextName.trim().length > 0);
+              }}
               placeholder="customers_daily"
               maxLength={255}
               disabled={isSubmitting}

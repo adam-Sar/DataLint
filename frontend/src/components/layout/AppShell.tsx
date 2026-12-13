@@ -48,18 +48,36 @@ export function AppShell({ children }: { children?: ReactNode }) {
             isCollapsed ? "justify-center px-2" : "justify-between",
           )}
         >
-          <NavLink to="/datasets" className="focus:outline-none">
-            <DataLintLogo collapsed={isCollapsed} />
-          </NavLink>
-          {!isCollapsed && (
+          {isCollapsed ? (
             <button
               type="button"
-              onClick={() => setCollapsed(true)}
-              className="hidden lg:inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-tag)] text-[var(--text-muted)] hover:bg-[var(--bg-raised)] hover:text-[var(--text-primary)] cursor-pointer"
-              aria-label="Collapse sidebar"
+              onClick={() => setCollapsed(false)}
+              className="group hidden lg:inline-flex h-9 w-9 items-center justify-center rounded-[var(--radius-control)] text-[var(--text-primary)] hover:bg-[var(--bg-raised)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] cursor-pointer"
+              aria-label="Expand sidebar"
+              title="Expand sidebar"
             >
-              <ChevronLeft className="h-4 w-4" strokeWidth={1.5} />
+              <span className="group-hover:hidden group-focus-visible:hidden">
+                <DataLintLogo collapsed />
+              </span>
+              <ChevronRight
+                className="hidden h-4 w-4 group-hover:block group-focus-visible:block"
+                strokeWidth={1.75}
+              />
             </button>
+          ) : (
+            <>
+              <NavLink to="/datasets" className="focus:outline-none">
+                <DataLintLogo collapsed={false} />
+              </NavLink>
+              <button
+                type="button"
+                onClick={() => setCollapsed(true)}
+                className="hidden lg:inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-tag)] text-[var(--text-muted)] hover:bg-[var(--bg-raised)] hover:text-[var(--text-primary)] cursor-pointer"
+                aria-label="Collapse sidebar"
+              >
+                <ChevronLeft className="h-4 w-4" strokeWidth={1.5} />
+              </button>
+            </>
           )}
         </div>
 
@@ -109,19 +127,6 @@ export function AppShell({ children }: { children?: ReactNode }) {
           ))}
         </nav>
       </div>
-
-      {isCollapsed && (
-        <div className="border-t border-[var(--border-hairline)] p-3">
-          <button
-            type="button"
-            onClick={() => setCollapsed(false)}
-            className="hidden lg:flex mx-auto h-8 w-8 items-center justify-center rounded-[var(--radius-control)] text-[var(--text-muted)] hover:bg-[var(--bg-raised)] hover:text-[var(--text-primary)] cursor-pointer"
-            aria-label="Expand sidebar"
-          >
-            <ChevronRight className="h-4 w-4" strokeWidth={1.5} />
-          </button>
-        </div>
-      )}
     </div>
   );
 

@@ -116,6 +116,11 @@ export interface DatasetResponse {
   current_version: DatasetVersionResponse | null;
 }
 
+export interface DatasetUpdateRequest {
+  name: string;
+  description?: string | null;
+}
+
 export interface DatasetListResponse {
   items: DatasetResponse[];
   pagination: Pagination;

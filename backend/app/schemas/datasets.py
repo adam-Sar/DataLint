@@ -94,4 +94,27 @@ class DatasetCreateForm(ApiModel):
         return trimmed or None
 
 
+class DatasetUpdateRequest(ApiModel):
+    """JSON payload for renaming a dataset and optionally updating description."""
+
+    name: str = Field(min_length=1, max_length=_MAX_NAME_LENGTH)
+    description: str | None = Field(default=None, max_length=_MAX_DESCRIPTION_LENGTH)
+
+    @field_validator("name")
+    @classmethod
+    def strip_and_require(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("name must not be blank")
+        return trimmed
+
+    @field_validator("description")
+    @classmethod
+    def strip_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        return trimmed or None
+
+
 UploadLiteral = Literal["file"]

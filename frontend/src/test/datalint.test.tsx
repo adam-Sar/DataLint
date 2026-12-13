@@ -11,6 +11,9 @@ import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { SpotArtwork } from "@/components/common/SpotArtwork";
 import AuthPage from "@/pages/AuthPage";
+import DatasetsCatalogPage from "@/pages/DatasetsCatalogPage";
+import { UploadDatasetModal } from "@/components/datasets/UploadDatasetModal";
+import { AppShell } from "@/components/layout/AppShell";
 import FindingsTab from "@/components/workbench/FindingsTab";
 import ProfileTab from "@/components/workbench/ProfileTab";
 import QualityScoreTab from "@/components/workbench/QualityScoreTab";
@@ -1193,5 +1196,155 @@ describe("VersionsDriftTab Changes & Diff + Synchronized Ordering", () => {
       expect(pressedBtns[0]).toBeDisabled();
       expect(pressedBtns[0]).toHaveAttribute("aria-pressed", "true");
     });
+  });
+});
+
+describe("Upload filename reset, collapsed logo expand, and dataset rename", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("updates dataset name when switching selected files unless manually edited", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          max_datasets_per_user: 5,
+          max_upload_size_bytes: 50_000_000,
+          dataset_retention_hours: 48,
+          agent_max_messages_per_thread: 6,
+          agent_thread_rate_limit_capacity: 3,
+          agent_thread_rate_limit_window_seconds: 900,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const { container } = renderWithQuery(
+      <UploadDatasetModal open onOpenChange={() => {}} />,
+    );
+    const fileInput = document.body.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).toBeTruthy();
+
+    await user.upload(
+      fileInput,
+      new File(["a,b\n1,2\n"], "first_file.csv", { type: "text/csv" }),
+    );
+    const nameInput = screen.getByLabelText("Dataset name") as HTMLInputElement;
+    expect(nameInput.value).toBe("first_file");
+
+    await user.upload(
+      fileInput,
+      new File(["x,y\n3,4\n"], "second_file.csv", { type: "text/csv" }),
+    );
+    expect(nameInput.value).toBe("second_file");
+
+    await user.clear(nameInput);
+    await user.type(nameInput, "Custom Name");
+    await user.upload(
+      fileInput,
+      new File(["p,q\n5,6\n"], "third_file.csv", { type: "text/csv" }),
+    );
+    expect(nameInput.value).toBe("Custom Name");
+    void container;
+  });
+
+  it("expands collapsed sidebar when clicking the top logo/arrow control", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({ id: "u1", email: "a@b.com", name: "Ada" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    renderWithQuery(
+      <AppShell>
+        <div>Body</div>
+      </AppShell>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    const expandBtn = screen.getByRole("button", { name: "Expand sidebar" });
+    expect(expandBtn).toBeInTheDocument();
+
+    await user.click(expandBtn);
+    expect(screen.getByRole("button", { name: "Collapse sidebar" })).toBeInTheDocument();
+  });
+
+  it("renames a dataset inline in the catalog via PATCH", async () => {
+    const user = userEvent.setup();
+    let currentName = "old_orders";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/datasets/ds-9") && init?.method === "PATCH") {
+        const parsed = JSON.parse(String(init.body ?? "{}"));
+        currentName = parsed.name;
+        return new Response(
+          JSON.stringify({
+            id: "ds-9",
+            name: currentName,
+            description: null,
+            created_at: "2026-12-13T10:00:00Z",
+            updated_at: "2026-12-13T12:00:00Z",
+            current_version: {
+              id: "v1",
+              version_number: 1,
+              format: "csv",
+              status: "stored",
+              original_filename: `${currentName}.csv`,
+              media_type: "text/csv",
+              size_bytes: 100,
+              row_count: 5,
+              column_count: 2,
+              content_sha256: "a".repeat(64),
+              created_at: "2026-12-13T10:00:00Z",
+              columns: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: "ds-9",
+              name: currentName,
+              description: null,
+              created_at: "2026-12-13T10:00:00Z",
+              updated_at: "2026-12-13T10:00:00Z",
+              current_version: {
+                id: "v1",
+                version_number: 1,
+                format: "csv",
+                status: "stored",
+                original_filename: `${currentName}.csv`,
+                media_type: "text/csv",
+                size_bytes: 100,
+                row_count: 5,
+                column_count: 2,
+                content_sha256: "a".repeat(64),
+                created_at: "2026-12-13T10:00:00Z",
+                columns: [],
+              },
+            },
+          ],
+          pagination: { page: 1, page_size: 50, total_items: 1, total_pages: 1 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    renderWithQuery(<DatasetsCatalogPage />);
+    expect(await screen.findByText("old_orders")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Rename old_orders" }));
+    const renameInput = screen.getByLabelText("New name for old_orders");
+    await user.clear(renameInput);
+    await user.type(renameInput, "fresh_orders");
+    await user.click(screen.getByRole("button", { name: "Save dataset name" }));
+
+    expect(await screen.findByText("fresh_orders")).toBeInTheDocument();
   });
 });

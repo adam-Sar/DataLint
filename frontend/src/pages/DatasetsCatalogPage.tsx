@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Database, Plus, Search, Trash2 } from "lucide-react";
-import { useDatasets, useDeleteDataset } from "@/api/hooks";
+import { ArrowUpRight, Check, Database, Pencil, Plus, Search, Trash2, X } from "lucide-react";
+import { useDatasets, useDeleteDataset, useRenameDataset } from "@/api/hooks";
 import { FormatBadge } from "@/components/common/DomainBadges";
 import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
@@ -27,9 +27,12 @@ export default function DatasetsCatalogPage() {
   const [formatFilter, setFormatFilter] = useState<FormatFilter>("all");
   const [uploadOpen, setUploadOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
 
   const { data, isLoading, isError, error, refetch } = useDatasets(page, 50);
   const deleteDataset = useDeleteDataset();
+  const renameDataset = useRenameDataset();
 
   const items = useMemo(() => {
     const raw = data?.items ?? [];
@@ -117,6 +120,10 @@ export default function DatasetsCatalogPage() {
         />
       )}
 
+      {renameDataset.isError && (
+        <ErrorBanner error={renameDataset.error} title="Could not rename dataset" />
+      )}
+
       {deleteDataset.isError && (
         <ErrorBanner error={deleteDataset.error} title="Could not delete dataset" />
       )}
@@ -177,17 +184,68 @@ export default function DatasetsCatalogPage() {
                 return (
                   <TableRow key={dataset.id}>
                     <TableCell className="max-w-md">
-                      <Link
-                        to={`/datasets/${dataset.id}`}
-                        className="group block focus:outline-none"
-                      >
-                        <div className="font-medium text-[var(--text-primary)] group-hover:text-[var(--accent-primary)]">
-                          {dataset.name}
-                        </div>
-                        <div className="truncate text-[12px] text-[var(--text-muted)]">
-                          {dataset.description || v?.original_filename || dataset.id}
-                        </div>
-                      </Link>
+                      {editingId === dataset.id ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const trimmed = renameDraft.trim();
+                            if (!trimmed || renameDataset.isPending) return;
+                            void renameDataset
+                              .mutateAsync({ datasetId: dataset.id, name: trimmed })
+                              .then(() => setEditingId(null));
+                          }}
+                          className="flex items-center gap-1.5"
+                        >
+                          <Input
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") {
+                                setEditingId(null);
+                                renameDataset.reset();
+                              }
+                            }}
+                            aria-label={`New name for ${dataset.name}`}
+                            maxLength={255}
+                            autoFocus
+                            disabled={renameDataset.isPending}
+                            className="h-8 text-[13px]"
+                          />
+                          <Button
+                            type="submit"
+                            size="sm"
+                            disabled={!renameDraft.trim() || renameDataset.isPending}
+                            aria-label="Save dataset name"
+                          >
+                            <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={renameDataset.isPending}
+                            onClick={() => {
+                              setEditingId(null);
+                              renameDataset.reset();
+                            }}
+                            aria-label="Cancel rename"
+                          >
+                            <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </Button>
+                        </form>
+                      ) : (
+                        <Link
+                          to={`/datasets/${dataset.id}`}
+                          className="group block focus:outline-none"
+                        >
+                          <div className="font-medium text-[var(--text-primary)] group-hover:text-[var(--accent-primary)]">
+                            {dataset.name}
+                          </div>
+                          <div className="truncate text-[12px] text-[var(--text-muted)]">
+                            {dataset.description || v?.original_filename || dataset.id}
+                          </div>
+                        </Link>
+                      )}
                     </TableCell>
                     <TableCell>{v ? <FormatBadge format={v.format} /> : "-"}</TableCell>
                     <TableCell className="font-mono text-[12px] text-[var(--text-secondary)] tabular-nums">
@@ -239,6 +297,20 @@ export default function DatasetsCatalogPage() {
                               <span>Inspect</span>
                               <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                             </Link>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                setRenameDraft(dataset.name);
+                                setEditingId(dataset.id);
+                                renameDataset.reset();
+                              }}
+                              aria-label={`Rename ${dataset.name}`}
+                              title={`Rename ${dataset.name}`}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-tag)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteId(dataset.id)}

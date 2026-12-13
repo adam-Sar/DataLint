@@ -666,3 +666,71 @@ def test_sql_transform_prepared_validation_checks_and_prevalidation(
     fail_payload = json.loads(fail_json)
     assert fail_payload["validation"]["status"] == "warning"
     assert "check_failed:No 'Other' values remain" in fail_payload["validation"]["impact"]["unexpected_side_effects"]
+
+
+def test_rename_dataset_updates_name_and_all_versions(
+    session: Session,
+    settings: Settings,
+) -> None:
+    from app.db.models.dataset import DatasetVersion
+    from app.ingestion.types import DatasetFormat, DatasetVersionStatus
+
+    owner = User(email="rename@example.com", name="Rename", password_hash="scrypt$00$00")
+    session.add(owner)
+    session.flush()
+
+    ds_id, ver_id = _ingest(
+        session,
+        settings,
+        owner,
+        name="initial_orders",
+        csv_bytes=b"id,amount\n1,10\n2,20\n",
+    )
+    v2 = DatasetVersion(
+        dataset_id=ds_id,
+        version_number=2,
+        format=DatasetFormat.CSV,
+        status=DatasetVersionStatus.STORED,
+        original_filename="initial_orders.csv",
+        media_type="text/csv",
+        storage_key=f"datasets/{ds_id}/v2.csv",
+        content_sha256="b" * 64,
+        size_bytes=20,
+        row_count=2,
+        column_count=2,
+    )
+    session.add(v2)
+    session.commit()
+
+    app = create_app()
+    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_current_user] = lambda: owner
+    app.dependency_overrides[get_dataset_service] = lambda: DatasetService(
+        session=session,
+        repository=DatasetRepository(session),
+        storage=LocalFileStorage(settings.storage_path),
+        validator=DatasetFileValidator(),
+        readers=MetadataReaderRegistry(
+            {
+                DatasetFormat.CSV: CsvMetadataReader(settings.csv_infer_schema_length),
+                DatasetFormat.PARQUET: ParquetMetadataReader(),
+            }
+        ),
+        settings=settings,
+    )
+    client = TestClient(app)
+
+    patch_resp = client.patch(f"/datasets/{ds_id}", json={"name": "Cleaned Orders"})
+    assert patch_resp.status_code == 200
+    body = patch_resp.json()
+    assert body["name"] == "Cleaned Orders"
+    assert body["current_version"]["original_filename"] == "Cleaned Orders.csv"
+
+    versions_resp = client.get(f"/datasets/{ds_id}/versions")
+    assert versions_resp.status_code == 200
+    filenames = [v["original_filename"] for v in versions_resp.json()["items"]]
+    assert filenames == ["Cleaned Orders.csv", "Cleaned Orders.csv"]
+
+    bad_resp = client.patch(f"/datasets/{ds_id}", json={"name": "   "})
+    assert bad_resp.status_code == 422
+    _ = ver_id

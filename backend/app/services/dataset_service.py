@@ -2,6 +2,7 @@
 
 import logging
 import math
+import re
 import shutil
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -229,6 +230,52 @@ class DatasetService:
             for row in frame.to_dicts()
         ]
         return version, list(frame.columns), rows
+
+    def update_dataset(
+        self,
+        dataset_id: UUID,
+        *,
+        owner_id: UUID,
+        name: str,
+        description: str | None = None,
+        update_description: bool = False,
+    ) -> Dataset:
+        dataset = self.session.scalar(
+            select(Dataset).where(Dataset.id == dataset_id, Dataset.owner_id == owner_id)
+        )
+        if dataset is None:
+            raise DatasetNotFoundError(dataset_id)
+
+        clean_name = name.strip()
+        clean_base = re.sub(r"\.(csv|parquet)$", "", clean_name, flags=re.IGNORECASE)
+        safe_base = re.sub(r'[\\/:*?"<>|]+', "_", clean_base).strip() or "dataset"
+
+        dataset.name = clean_name
+        if update_description:
+            dataset.description = description
+        dataset.updated_at = datetime.now(UTC)
+
+        versions = list(
+            self.session.scalars(
+                select(DatasetVersion)
+                .where(DatasetVersion.dataset_id == dataset_id)
+                .execution_options(populate_existing=True)
+            ).all()
+        )
+        for version in versions:
+            ext = (
+                version.format.value
+                if hasattr(version.format, "value")
+                else str(version.format)
+            ).lower()
+            version.original_filename = f"{safe_base}.{ext}"[:512]
+
+        self.session.commit()
+        self.session.expire_all()
+        refreshed = self.repository.get(dataset_id)
+        if refreshed is None:  # pragma: no cover - row existed in transaction
+            raise DatasetNotFoundError(dataset_id)
+        return refreshed
 
     def delete_dataset(self, dataset_id: UUID, *, owner_id: UUID) -> None:
         dataset = self.session.scalar(

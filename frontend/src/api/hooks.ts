@@ -424,6 +424,20 @@ export function useDatasetMutations(datasetId: string) {
   };
 }
 
+export function useRenameDataset() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ datasetId, name }: { datasetId: string; name: string }) =>
+      datasetsApi.update(datasetId, { name }),
+    onSuccess: (updated, { datasetId }) => {
+      qc.setQueryData(queryKeys.dataset(datasetId), updated);
+      void qc.invalidateQueries({ queryKey: ["dataset", datasetId] });
+      void qc.invalidateQueries({ queryKey: ["datasets"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "threads"] });
+    },
+  });
+}
+
 export function useDeleteDataset() {
   const qc = useQueryClient();
   return useMutation({

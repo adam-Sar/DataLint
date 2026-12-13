@@ -21,6 +21,7 @@ from app.schemas.datasets import (
     DatasetListResponse,
     DatasetResponse,
     DatasetRowsPreviewResponse,
+    DatasetUpdateRequest,
     DatasetVersionListResponse,
     DatasetVersionResponse,
     Pagination,
@@ -152,6 +153,30 @@ def get_dataset(
     service: Annotated[DatasetService, Depends(get_dataset_service)],
 ) -> DatasetResponse:
     return _to_dataset_response(service.get(dataset_id))
+
+
+@router.patch(
+    "/{dataset_id}",
+    response_model=DatasetResponse,
+    dependencies=[Depends(verify_dataset_access)],
+    responses={404: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+    summary="Rename a dataset and update metadata across versions",
+    operation_id="update_dataset",
+)
+def update_dataset(
+    dataset_id: UUID,
+    payload: DatasetUpdateRequest,
+    service: Annotated[DatasetService, Depends(get_dataset_service)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> DatasetResponse:
+    updated = service.update_dataset(
+        dataset_id,
+        owner_id=current_user.id,
+        name=payload.name,
+        description=payload.description,
+        update_description="description" in payload.model_fields_set,
+    )
+    return _to_dataset_response(updated)
 
 
 @router.delete(

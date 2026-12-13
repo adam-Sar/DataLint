@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   GitCompare,
+  Pencil,
   Play,
   Trash2,
   X,
@@ -23,10 +24,12 @@ import {
   useDeleteDataset,
   useInterpretations,
   useRecommendations,
+  useRenameDataset,
 } from "@/api/hooks";
 import { FormatBadge, GradeBadge } from "@/components/common/DomainBadges";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -67,7 +70,10 @@ export default function DatasetWorkbenchPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
   const deleteDataset = useDeleteDataset();
+  const renameDataset = useRenameDataset();
 
   const tabParam = searchParams.get("tab") as WorkbenchTabId | null;
   const activeTab: WorkbenchTabId = TABS.some((t) => t.id === tabParam)
@@ -87,6 +93,8 @@ export default function DatasetWorkbenchPage() {
 
   useEffect(() => {
     setSelectedVersionId("");
+    setRenaming(false);
+    setRenameDraft("");
   }, [datasetId]);
 
   const activeVersionId = selectedVersionId || latestVersion?.id || "";
@@ -264,9 +272,74 @@ export default function DatasetWorkbenchPage() {
         <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
           <div className="space-y-2 min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className="text-[24px] font-medium tracking-[-0.015em] text-[var(--text-primary)] leading-tight">
-                {dataset.name}
-              </h1>
+              {renaming ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const trimmed = renameDraft.trim();
+                    if (!trimmed || renameDataset.isPending) return;
+                    void renameDataset
+                      .mutateAsync({ datasetId: dataset.id, name: trimmed })
+                      .then(() => setRenaming(false));
+                  }}
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  <Input
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        setRenaming(false);
+                        renameDataset.reset();
+                      }
+                    }}
+                    aria-label="New dataset name"
+                    maxLength={255}
+                    autoFocus
+                    disabled={renameDataset.isPending}
+                    className="h-9 w-64 text-[15px] font-medium"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={!renameDraft.trim() || renameDataset.isPending}
+                  >
+                    <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>{renameDataset.isPending ? "Saving..." : "Save"}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={renameDataset.isPending}
+                    onClick={() => {
+                      setRenaming(false);
+                      renameDataset.reset();
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                </form>
+              ) : (
+                <>
+                  <h1 className="text-[24px] font-medium tracking-[-0.015em] text-[var(--text-primary)] leading-tight">
+                    {dataset.name}
+                  </h1>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameDraft(dataset.name);
+                      setRenaming(true);
+                      renameDataset.reset();
+                    }}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-tag)] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+                    aria-label="Rename dataset"
+                    title="Rename dataset across all sections and versions"
+                  >
+                    <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  </button>
+                </>
+              )}
               {activeVersion && <FormatBadge format={activeVersion.format} />}
               {scoreReady && scoreQuery.data && (
                 <div className="inline-flex items-center gap-1.5 rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-0.5">
@@ -444,6 +517,14 @@ export default function DatasetWorkbenchPage() {
             )}
           </div>
         </div>
+
+        {renameDataset.isError && (
+          <ErrorBanner
+            error={renameDataset.error}
+            title="Could not rename dataset"
+            className="mt-3"
+          />
+        )}
 
         {deleteDataset.isError && (
           <ErrorBanner

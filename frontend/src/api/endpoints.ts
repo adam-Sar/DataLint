@@ -12,6 +12,7 @@ import type {
   DatasetProfileResponse,
   DatasetResponse,
   DatasetRowsPreviewResponse,
+  DatasetUpdateRequest,
   DatasetVersionListResponse,
   DetectionRunResponse,
   FindingListResponse,
@@ -63,6 +64,11 @@ export const datasetsApi = {
     requestJson<DatasetListResponse>(withPage("/datasets", page, pageSize)),
   get: (datasetId: string) =>
     requestJson<DatasetResponse>(`/datasets/${datasetId}`),
+  update: (datasetId: string, payload: DatasetUpdateRequest) =>
+    requestJson<DatasetResponse>(`/datasets/${datasetId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
   remove: (datasetId: string) =>
     requestJson<void>(`/datasets/${datasetId}`, { method: "DELETE" }),
   listVersions: (datasetId: string, page = 1, pageSize = 50) =>
